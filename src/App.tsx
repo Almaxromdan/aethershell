@@ -71,6 +71,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   edge: "top",
   glassOpacity: 0.72,
   autoPurgeRam: false,
+  autoHideFullscreen: true,
   tabOrder: ["media", "dropzone", "system", "calendar", "apps"],
   hiddenTabs: [],
 };
@@ -125,6 +126,13 @@ function parseJump(text: string): number | null {
   return parts.reduce((acc, p) => acc * 60 + p, 0);
 }
 
+function isFormInputFocused(): boolean {
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = el.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
 const PROFILES: ProfileMeta[] = [
   { id: "work", label: "Trabajo", subtitle: "Telemetría activa · Regla 20-20-20", telemetryMs: 2500, ergoActive: true },
   { id: "focus", label: "Enfoque", subtitle: "Mínimo ruido · Telemetría suave", telemetryMs: 5000, ergoActive: true },
@@ -133,10 +141,10 @@ const PROFILES: ProfileMeta[] = [
 ];
 
 const INITIAL_SNAPSHOT: SystemSnapshot = {
-  cpu_percent: 8.0,
-  ram_used_gb: 6.1,
+  cpu_percent: 6.0,
+  ram_used_gb: 5.8,
   ram_total_gb: 16.0,
-  ram_percent: 38.0,
+  ram_percent: 36.0,
   health_label: "Óptimo · Equipo fluido y fresco",
   health_level: "optimal",
   disks: [],
@@ -155,12 +163,18 @@ const INITIAL_LIVE: IslandLiveState = {
     duration_sec: 0,
     can_seek: false,
   },
-  power: { has_battery: true, battery_percent: 85, is_charging: false, device_label: "Windows 11" },
+  power: { has_battery: true, battery_percent: 100, is_charging: true, device_label: "Windows 11" },
 };
 
 const WORK_CYCLE_SEC = 20 * 60;
 const BREAK_SEC = 20;
 const WEEK_DAYS = ["L", "M", "X", "J", "V", "S", "D"];
+
+interface ErgoSyncState {
+  secondsUntilBreak: number;
+  ergoEnabled: boolean;
+  breaksCompleted: number;
+}
 
 export function App() {
   const windowRole = useMemo(() => getWindowRole(), []);
@@ -175,7 +189,7 @@ export function App() {
   const [fullscreenBusy, setFullscreenBusy] = useState(false);
 
   const [shellStatus, setShellStatus] = useState<ShellIntegrationStatus>({
-    taskbar_hidden: true,
+    taskbar_hidden: false,
     fast_boot_enabled: false,
     launched_fast_boot: false,
     fullscreen_or_game_detected: false,
@@ -219,6 +233,11 @@ export function App() {
   const [spotlightModule, setSpotlightModule] = useState<ModuleId | "restore" | "ergo_break">("launcher");
   const [spotlightFiles, setSpotlightFiles] = useState<string[]>([]);
 
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const pinnedRef = useRef(pinnedOpen);
+  pinnedRef.current = pinnedOpen;
+  const pointerDownRef = useRef(false);
   const collapseTimerRef = useRef<number | null>(null);
   const retractTimerRef = useRef<number | null>(null);
   const lastAutoPurgeRef = useRef<number>(0);
@@ -244,6 +263,31 @@ export function App() {
     document.documentElement.style.setProperty("--glass-alpha", String(settings.glassOpacity));
   }, [settings.theme, settings.glassOpacity]);
 
+  // Sync auto-hide fullscreen preference to Rust
+  useEffect(() => {
+    if (!isTauriEnv() || windowRole !== "main") return;
+    api.setAutoHideFullscreen(settings.autoHideFullscreen).catch(() => {});
+  }, [settings.autoHideFullscreen, windowRole]);
+
+  // Reposition Island immediately when user changes edge in Settings
+  useEffect(() => {
+    if (!isTauriEnv() || windowRole !== "main") return;
+    api.setIslandGeometry(expandedRef.current ? "expanded" : "compact", settings.edge).catch(() => {});
+  }, [settings.edge, windowRole]);
+
+  // Global pointer-up listener so slider drags never get interrupted by mouseleave
+  useEffect(() => {
+    const onUp = () => {
+      pointerDownRef.current = false;
+    };
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  }, []);
+
   const updateSettings = useCallback((next: AppSettings) => {
     setSettings(next);
     try {
@@ -254,7 +298,7 @@ export function App() {
     if (isTauriEnv()) api.syncShellEvent("aether://settings-changed", next).catch(() => {});
   }, []);
 
-  const pushToast = useCallback((text: string, ms = 4500) => {
+  const pushToast = useCallback((text: string, ms = 4200) => {
     setToast(text);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), ms);
@@ -275,16 +319,59 @@ export function App() {
     }
   }, []);
 
-  // Island geometry: follows expanded state and configured edge
-  useEffect(() => {
-    if (!isTauriEnv() || windowRole !== "main") return;
-    api.setIslandGeometry(expanded ? "expanded" : "compact", settings.edge).catch(() => {});
-  }, [expanded, settings.edge, windowRole]);
+  const expandIslandSmoothly = useCallback(() => {
+    if (collapseTimerRef.current) {
+      window.clearTimeout(collapseTimerRef.current);
+      collapseTimerRef.current = null;
+    }
+    if (retractTimerRef.current) {
+      window.clearTimeout(retractTimerRef.current);
+      retractTimerRef.current = null;
+    }
+    setIsCollapsing(false);
+    if (!expandedRef.current) {
+      if (isTauriEnv()) {
+        api.setIslandGeometry("expanded", settings.edge).catch(() => {});
+      }
+      setExpanded(true);
+    }
+  }, [settings.edge]);
+
+  const collapseIslandSmoothly = useCallback(
+    (force = false) => {
+      if (!expandedRef.current) return;
+      if (!force && (pinnedRef.current || pointerDownRef.current || isFormInputFocused())) {
+        return;
+      }
+      setIsCollapsing(true);
+      if (retractTimerRef.current) window.clearTimeout(retractTimerRef.current);
+      retractTimerRef.current = window.setTimeout(() => {
+        setExpanded(false);
+        setIsCollapsing(false);
+        if (isTauriEnv()) {
+          api.setIslandGeometry("compact", settings.edge).catch(() => {});
+        }
+      }, 210);
+    },
+    [settings.edge]
+  );
+
+  const scheduleCollapseOnLeave = useCallback(() => {
+    if (pinnedRef.current) return;
+    if (collapseTimerRef.current) window.clearTimeout(collapseTimerRef.current);
+    collapseTimerRef.current = window.setTimeout(() => {
+      if (pinnedRef.current || pointerDownRef.current || isFormInputFocused()) return;
+      collapseIslandSmoothly(false);
+    }, 520);
+  }, [collapseIslandSmoothly]);
 
   // Cross-window events
   useEffect(() => {
     let unSettings: (() => void) | undefined;
     let unTimer: (() => void) | undefined;
+    let unProfile: (() => void) | undefined;
+    let unErgoSync: (() => void) | undefined;
+    let unErgoAction: (() => void) | undefined;
     let unOpen: (() => void) | undefined;
 
     safeListen<AppSettings>("aether://settings-changed", (next) => setSettings(next)).then((fn) => {
@@ -295,21 +382,97 @@ export function App() {
     }).then((fn) => {
       unTimer = fn;
     });
+    safeListen<string>("aether://profile-changed", (prof) => {
+      if (prof === "work" || prof === "focus" || prof === "game" || prof === "meeting") {
+        setActiveProfile(prof);
+      }
+    }).then((fn) => {
+      unProfile = fn;
+    });
+    safeListen<ErgoSyncState>("aether://ergo-sync", (st) => {
+      if (windowRole === "spotlight" && st) {
+        setSecondsUntilBreak(st.secondsUntilBreak);
+        setErgoEnabled(st.ergoEnabled);
+        setBreaksCompleted(st.breaksCompleted);
+      }
+    }).then((fn) => {
+      unErgoSync = fn;
+    });
+    safeListen<string>("aether://ergo-action", (act) => {
+      if (windowRole === "main") {
+        if (act === "toggle") setErgoEnabled((v) => !v);
+        if (act === "reset") setSecondsUntilBreak(WORK_CYCLE_SEC);
+        if (act === "complete") setBreaksCompleted((c) => c + 1);
+      }
+    }).then((fn) => {
+      unErgoAction = fn;
+    });
+
     if (windowRole === "spotlight") {
       safeListen<{ module: string; dropped_files: string[] }>("aether://open-spotlight", (payload) => {
-        setSpotlightModule((payload.module as ModuleId | "restore" | "ergo_break") || "launcher");
+        const mod = (payload.module as ModuleId | "restore" | "ergo_break") || "launcher";
+        setSpotlightModule(mod);
         setSpotlightFiles(payload.dropped_files ?? []);
-        if (payload.module === "ergo_break") setBreakRemaining(BREAK_SEC);
+        if (mod === "ergo_break") setBreakRemaining(BREAK_SEC);
+        if (isTauriEnv()) {
+          api.getShellStatus().then(setShellStatus).catch(() => {});
+          api.getClipboardHistory().then(setClipboard).catch(() => {});
+        }
       }).then((fn) => {
         unOpen = fn;
       });
     }
+
     return () => {
       unSettings?.();
       unTimer?.();
+      unProfile?.();
+      unErgoSync?.();
+      unErgoAction?.();
       unOpen?.();
     };
   }, [windowRole]);
+
+  // Spotlight cold-start & window focus sync
+  useEffect(() => {
+    if (!isTauriEnv() || windowRole !== "spotlight") return;
+    const syncSpotlight = () => {
+      api
+        .getSpotlightPayload()
+        .then((payload) => {
+          const mod = (payload.module as ModuleId | "restore" | "ergo_break") || "launcher";
+          setSpotlightModule(mod);
+          setSpotlightFiles(payload.dropped_files ?? []);
+          if (mod === "ergo_break") setBreakRemaining(BREAK_SEC);
+        })
+        .catch(() => {});
+      api.getShellStatus().then(setShellStatus).catch(() => {});
+      api.getClipboardHistory().then(setClipboard).catch(() => {});
+    };
+    syncSpotlight();
+    window.addEventListener("focus", syncSpotlight);
+    return () => window.removeEventListener("focus", syncSpotlight);
+  }, [windowRole]);
+
+  // Live telemetry polling inside Spotlight when MonitorModal is open
+  useEffect(() => {
+    if (!isTauriEnv() || windowRole !== "spotlight" || spotlightModule !== "monitor") return;
+    let cancelled = false;
+    const loadFull = () => {
+      api
+        .getSystemSnapshot(true)
+        .then((s) => {
+          if (!cancelled) setSnapshot(s);
+        })
+        .catch(() => {});
+    };
+    loadFull();
+    const id = window.setInterval(loadFull, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [windowRole, spotlightModule]);
 
   // Clock
   useEffect(() => {
@@ -317,22 +480,31 @@ export function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Escape closes Spotlight
+  // Escape handling
   useEffect(() => {
-    if (windowRole !== "spotlight") return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") api.closeSpotlight().catch(() => {});
+      if (e.key === "Escape") {
+        if (windowRole === "spotlight") {
+          api.closeSpotlight().catch(() => {});
+        } else {
+          if (document.activeElement instanceof HTMLElement) {
+            document.activeElement.blur();
+          }
+          setPinnedOpen(false);
+          collapseIslandSmoothly(true);
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [windowRole]);
+  }, [windowRole, collapseIslandSmoothly]);
 
   // Instant timer completion
   useEffect(() => {
     if (windowRole !== "main" || timerEnd === null) return;
     if (Date.now() >= timerEnd) {
       setTimerEnd(null);
-      pushToast("⏱ Temporizador terminado", 9000);
+      pushToast("⏱ Temporizador terminado", 8000);
     }
   }, [now, timerEnd, windowRole, pushToast]);
 
@@ -347,19 +519,19 @@ export function App() {
     if (due.length > 0) {
       const ids = new Set(due.map((d) => d.id));
       persistReminders(remindersRef.current.map((r) => (ids.has(r.id) ? { ...r, notified: true } : r)));
-      pushToast(`🔔 ${due[0].title}${due.length > 1 ? ` (+${due.length - 1})` : ""}`, 10000);
+      pushToast(`🔔 ${due[0].title}${due.length > 1 ? ` (+${due.length - 1})` : ""}`, 9000);
     }
   }, [now.getMinutes(), now.getHours(), now.getDate(), windowRole, persistReminders, pushToast]);
 
-  // Initial data
+  // Initial data (main window)
   useEffect(() => {
-    if (!isTauriEnv()) return;
+    if (!isTauriEnv() || windowRole !== "main") return;
     api.getShellStatus().then(setShellStatus).catch(() => {});
     api.getClipboardHistory().then(setClipboard).catch(() => {});
-    if (windowRole === "main") api.getIslandLive().then(applyLive).catch(() => {});
+    api.getIslandLive().then(applyLive).catch(() => {});
   }, [windowRole, applyLive]);
 
-  // Album art / video thumbnail follows the current track
+  // Album art / video thumbnail follows the current track (from non-blocking cache)
   const mediaKey = liveState.media.has_session
     ? `${liveState.media.title}|${liveState.media.artist}|${liveState.media.source_app}`
     : "";
@@ -369,7 +541,21 @@ export function App() {
       setThumb(null);
       return;
     }
-    api.getMediaThumbnail().then((t) => setThumb(t ?? null)).catch(() => setThumb(null));
+    let cancelled = false;
+    const fetchThumb = () => {
+      api
+        .getMediaThumbnail()
+        .then((t) => {
+          if (!cancelled) setThumb(t ?? null);
+        })
+        .catch(() => {});
+    };
+    fetchThumb();
+    const retry = window.setTimeout(fetchThumb, 900);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(retry);
+    };
   }, [mediaKey, windowRole]);
 
   // Native drag & drop onto the island
@@ -396,7 +582,7 @@ export function App() {
       })
       .catch(() => {});
     return () => unlisten?.();
-  }, [windowRole]);
+  }, [windowRole, expandIslandSmoothly]);
 
   // Backend events
   useEffect(() => {
@@ -408,7 +594,7 @@ export function App() {
     safeListen<ClipboardEntry>("aether://clipboard-updated", (entry) => {
       api.getClipboardHistory().then(setClipboard).catch(() => {});
       if (windowRole === "main" && entry?.preview) {
-        pushToast(`📋 ${entry.preview.replace(/\s+/g, " ").slice(0, 34)}`, 2600);
+        pushToast(`📋 ${entry.preview.replace(/\s+/g, " ").slice(0, 34)}`, 2400);
       }
     }).then((fn) => {
       unClip = fn;
@@ -419,7 +605,7 @@ export function App() {
     };
   }, [windowRole, pushToast]);
 
-  // Telemetry + live media polling (main window)
+  // Telemetry + live cached media polling (main window)
   useEffect(() => {
     if (!isTauriEnv() || windowRole !== "main") return;
     let cancelled = false;
@@ -428,7 +614,7 @@ export function App() {
     const refresh = () => {
       if (lowPowerActive && !expanded) return;
       api
-        .getSystemSnapshot()
+        .getSystemSnapshot(false)
         .then((s) => {
           if (cancelled) return;
           setSnapshot(s);
@@ -452,7 +638,7 @@ export function App() {
     refresh();
     refreshLive();
     const t1 = window.setInterval(refresh, currentProfileMeta.telemetryMs);
-    const t2 = window.setInterval(refreshLive, mediaTabOpen ? 1000 : Math.max(2500, currentProfileMeta.telemetryMs));
+    const t2 = window.setInterval(refreshLive, mediaTabOpen ? 1000 : 2200);
     return () => {
       cancelled = true;
       window.clearInterval(t1);
@@ -466,7 +652,7 @@ export function App() {
     api.getSystemVolume().then(setVolume).catch(() => {});
   }, [expanded, activeTab, windowRole]);
 
-  // Bluetooth batteries when the system tab opens (cached 60s)
+  // Bluetooth batteries when the system tab opens (cached 60s, async non-blocking)
   useEffect(() => {
     if (windowRole !== "main" || !isTauriEnv() || !expanded || activeTab !== "system") return;
     if (Date.now() - btFetchedRef.current < 60_000) return;
@@ -474,7 +660,7 @@ export function App() {
     api.getBluetoothBatteries().then(setBtBatteries).catch(() => {});
   }, [expanded, activeTab, windowRole]);
 
-  // 20-20-20 cycle
+  // 20-20-20 cycle (main window) + broadcast state periodically
   useEffect(() => {
     if (windowRole !== "main" || !ergoEnabled || !currentProfileMeta.ergoActive || lowPowerActive) return;
     const timer = window.setInterval(() => {
@@ -497,7 +683,10 @@ export function App() {
         if (prev === null) return null;
         if (prev <= 1) {
           setBreaksCompleted((c) => c + 1);
-          api.closeSpotlight().catch(() => {});
+          if (isTauriEnv()) {
+            api.syncShellEvent("aether://ergo-action", "complete").catch(() => {});
+            api.closeSpotlight().catch(() => {});
+          }
           return null;
         }
         return prev - 1;
@@ -505,33 +694,6 @@ export function App() {
     }, 1000);
     return () => window.clearInterval(id);
   }, [windowRole, spotlightModule, breakRemaining]);
-
-  function expandIslandSmoothly() {
-    if (collapseTimerRef.current) {
-      window.clearTimeout(collapseTimerRef.current);
-      collapseTimerRef.current = null;
-    }
-    if (retractTimerRef.current) {
-      window.clearTimeout(retractTimerRef.current);
-      retractTimerRef.current = null;
-    }
-    setIsCollapsing(false);
-    setExpanded(true);
-  }
-
-  function collapseIslandSmoothly() {
-    if (!expanded) return;
-    setIsCollapsing(true);
-    retractTimerRef.current = window.setTimeout(() => {
-      setExpanded(false);
-      setIsCollapsing(false);
-    }, 230);
-  }
-
-  const handleMouseLeaveIsland = () => {
-    if (pinnedOpen) return;
-    collapseTimerRef.current = window.setTimeout(() => collapseIslandSmoothly(), 340);
-  };
 
   const handleSelectProfile = useCallback(async (id: ProfileId) => {
     setActiveProfile(id);
@@ -553,7 +715,7 @@ export function App() {
   const handleMediaAction = async (action: "play_pause" | "next" | "prev") => {
     if (!isTauriEnv()) return;
     await api.controlMedia(action).catch(() => {});
-    window.setTimeout(() => api.getIslandLive().then(applyLive).catch(() => {}), 220);
+    window.setTimeout(() => api.getIslandLive().then(applyLive).catch(() => {}), 350);
   };
 
   const commitSeek = (seconds: number | null) => {
@@ -564,7 +726,9 @@ export function App() {
     setSeekDraft(null);
     api
       .seekMedia(seconds)
-      .then(() => api.getIslandLive().then(applyLive))
+      .then(() => {
+        window.setTimeout(() => api.getIslandLive().then(applyLive).catch(() => {}), 250);
+      })
       .catch((e) => pushToast(String(e), 3000));
   };
 
@@ -598,9 +762,23 @@ export function App() {
   };
 
   const openModuleInCenter = (mod: ModuleId | "restore" | "ergo_break") => {
-    if (isTauriEnv()) api.openSpotlightModule(mod, droppedFiles).catch(() => {});
+    if (isTauriEnv()) {
+      if (mod === "ergonomics") {
+        api
+          .syncShellEvent("aether://ergo-sync", {
+            secondsUntilBreak,
+            ergoEnabled,
+            breaksCompleted,
+          } satisfies ErgoSyncState)
+          .catch(() => {});
+      }
+      api.openSpotlightModule(mod, droppedFiles).catch(() => {});
+    }
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
     setPinnedOpen(false);
-    collapseIslandSmoothly();
+    collapseIslandSmoothly(true);
   };
 
   const addReminder = () => {
@@ -616,7 +794,7 @@ export function App() {
     };
     persistReminders([...remindersRef.current, r]);
     setRemTitle("");
-    pushToast(`Recordatorio guardado · ${r.time}`, 2200);
+    pushToast(`Recordatorio guardado · ${r.time}`, 2400);
   };
 
   const toggleReminder = (id: string) =>
@@ -729,8 +907,14 @@ export function App() {
               secondsUntilBreak={secondsUntilBreak}
               ergoEnabled={ergoEnabled}
               breaksCompleted={breaksCompleted}
-              onToggleErgo={() => setErgoEnabled((v) => !v)}
-              onResetErgo={() => setSecondsUntilBreak(WORK_CYCLE_SEC)}
+              onToggleErgo={() => {
+                setErgoEnabled((v) => !v);
+                if (isTauriEnv()) api.syncShellEvent("aether://ergo-action", "toggle").catch(() => {});
+              }}
+              onResetErgo={() => {
+                setSecondsUntilBreak(WORK_CYCLE_SEC);
+                if (isTauriEnv()) api.syncShellEvent("aether://ergo-action", "reset").catch(() => {});
+              }}
               onStartBreakNow={() => {
                 setBreakRemaining(BREAK_SEC);
                 switchModule("ergo_break");
@@ -815,12 +999,30 @@ export function App() {
     .filter(Boolean)
     .join(" ");
 
+  const CollapseChevron =
+    settings.edge === "bottom"
+      ? ChevronDown
+      : settings.edge === "left"
+        ? ChevronLeft
+        : settings.edge === "right"
+          ? ChevronRight
+          : ChevronUp;
+
   return (
-    <div className={`island-viewport ${lowPowerActive ? "low-power-mode" : ""}`}>
+    <div
+      className={`island-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
+      onMouseEnter={expandIslandSmoothly}
+      onMouseLeave={scheduleCollapseOnLeave}
+      onPointerDown={() => {
+        pointerDownRef.current = true;
+        if (collapseTimerRef.current) {
+          window.clearTimeout(collapseTimerRef.current);
+          collapseTimerRef.current = null;
+        }
+      }}
+    >
       <div
         className={pillClass}
-        onMouseEnter={expandIslandSmoothly}
-        onMouseLeave={handleMouseLeaveIsland}
         onClick={() => {
           if (!expanded) expandIslandSmoothly();
         }}
@@ -873,7 +1075,7 @@ export function App() {
                   />
                 </svg>
               </div>
-              {!vertical && <ChevronDown size={13} />}
+              {!vertical && (settings.edge === "bottom" ? <ChevronUp size={13} /> : <ChevronDown size={13} />)}
             </div>
           </>
         ) : (
@@ -912,12 +1114,15 @@ export function App() {
                   className="island-tab-btn"
                   style={{ padding: "4px 6px" }}
                   onClick={() => {
+                    if (document.activeElement instanceof HTMLElement) {
+                      document.activeElement.blur();
+                    }
                     setPinnedOpen(false);
-                    collapseIslandSmoothly();
+                    collapseIslandSmoothly(true);
                   }}
                   title="Contraer"
                 >
-                  <ChevronUp size={13} />
+                  <CollapseChevron size={13} />
                 </button>
               </div>
             </div>

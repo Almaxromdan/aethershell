@@ -1,4 +1,7 @@
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaNowPlaying {
@@ -33,6 +36,88 @@ pub struct BluetoothBattery {
     pub percent: u8,
 }
 
+#[derive(Default)]
+pub struct CachedIslandData {
+    pub live: Option<IslandLiveState>,
+    pub thumbnail: Option<String>,
+    pub track_key: String,
+}
+
+pub type SharedIslandCache = Arc<RwLock<CachedIslandData>>;
+
+pub fn new_island_cache() -> SharedIslandCache {
+    Arc::new(RwLock::new(CachedIslandData {
+        live: Some(IslandLiveState {
+            media: empty_media(),
+            power: PowerBatteryInfo {
+                has_battery: false,
+                battery_percent: 100,
+                is_charging: true,
+                device_label: "Windows 11".into(),
+            },
+        }),
+        thumbnail: None,
+        track_key: String::new(),
+    }))
+}
+
+/// Spawns a dedicated MTA background thread so WinRT `.join()` NEVER runs on or blocks the STA UI thread.
+pub fn spawn_island_background_worker(cache: SharedIslandCache, low_power: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("aether-mta-media".into())
+        .spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+
+            loop {
+                let media = platform::read_media_now_playing();
+                let power = platform::read_power_battery();
+                let new_key = if media.has_session {
+                    format!("{}|{}|{}", media.title, media.artist, media.source_app)
+                } else {
+                    String::new()
+                };
+
+                let need_thumb = if !media.has_session {
+                    false
+                } else if let Ok(guard) = cache.read() {
+                    guard.track_key != new_key
+                } else {
+                    false
+                };
+
+                let fetched_thumb = if need_thumb {
+                    platform::read_media_thumbnail()
+                } else {
+                    None
+                };
+
+                if let Ok(mut guard) = cache.write() {
+                    if !media.has_session {
+                        guard.track_key.clear();
+                        guard.thumbnail = None;
+                    } else if need_thumb {
+                        guard.track_key = new_key;
+                        guard.thumbnail = fetched_thumb;
+                    }
+                    guard.live = Some(IslandLiveState { media, power });
+                }
+
+                let sleep_ms = if low_power.load(Ordering::Relaxed) {
+                    3000
+                } else {
+                    1100
+                };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+            }
+        });
+}
+
 pub fn empty_media() -> MediaNowPlaying {
     MediaNowPlaying {
         has_session: false,
@@ -58,7 +143,6 @@ pub fn clean_app_id(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Maps an AppUserModelId to a friendly "where is it playing" label.
 pub fn friendly_source_name(raw: &str) -> String {
     let lower = raw.to_lowercase();
     let table: [(&str, &str); 22] = [
@@ -176,7 +260,9 @@ mod platform {
     };
     use windows::Storage::Streams::DataReader;
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-    use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
@@ -186,7 +272,14 @@ mod platform {
         VK_MEDIA_PREV_TRACK,
     };
 
+    fn ensure_mta() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+    }
+
     fn current_session() -> Option<GlobalSystemMediaTransportControlsSession> {
+        ensure_mta();
         let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .ok()?
             .join()
@@ -262,7 +355,7 @@ mod platform {
         let thumb = props.Thumbnail().ok()?;
         let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
         let size = stream.Size().ok()? as u32;
-        if size == 0 || size > 8_000_000 {
+        if size == 0 || size > 4_000_000 {
             return None;
         }
         let reader = DataReader::CreateDataReader(&stream).ok()?;
@@ -273,7 +366,8 @@ mod platform {
     }
 
     pub fn seek_media(seconds: f64) -> Result<(), String> {
-        let session = current_session().ok_or_else(|| "No hay reproducción activa".to_string())?;
+        let session =
+            current_session().ok_or_else(|| "No hay reproducción activa".to_string())?;
         let start = session
             .GetTimelineProperties()
             .ok()
@@ -288,7 +382,7 @@ mod platform {
         if ok {
             Ok(())
         } else {
-            Err("La aplicación no permite saltar a esa posición".into())
+            Err("La aplicación actual no soporta barra de progreso".into())
         }
     }
 
@@ -328,8 +422,8 @@ mod platform {
     }
 
     fn endpoint_volume() -> Result<IAudioEndpointVolume, String> {
+        ensure_mta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(
                 &MMDeviceEnumerator,
                 None::<&windows::core::IUnknown>,
@@ -339,9 +433,8 @@ mod platform {
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eMultimedia)
                 .map_err(|e| e.to_string())?;
-            let vol: IAudioEndpointVolume = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| e.to_string())?;
+            let vol: IAudioEndpointVolume =
+                device.Activate(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
             Ok(vol)
         }
     }
@@ -443,16 +536,8 @@ mod platform {
     }
 }
 
-pub fn get_island_live_state() -> IslandLiveState {
-    IslandLiveState {
-        media: platform::read_media_now_playing(),
-        power: platform::read_power_battery(),
-    }
-}
-
 pub use platform::{
-    get_system_volume, read_bluetooth_batteries, read_media_thumbnail, seek_media,
-    send_media_control, set_system_volume,
+    get_system_volume, read_bluetooth_batteries, seek_media, send_media_control, set_system_volume,
 };
 
 #[cfg(test)]
@@ -485,7 +570,9 @@ mod tests {
         assert_eq!(base64_encode(b"Man"), "TWFu");
         assert_eq!(base64_encode(b"Ma"), "TWE=");
         assert_eq!(base64_encode(b"M"), "TQ==");
-        assert!(image_data_url(&[0x89, b'P', b'N', b'G', 1]).starts_with("data:image/png;base64,"));
+        assert!(
+            image_data_url(&[0x89, b'P', b'N', b'G', 1]).starts_with("data:image/png;base64,")
+        );
         assert!(image_data_url(&[0xFF, 0xD8, 1]).starts_with("data:image/jpeg;base64,"));
     }
 

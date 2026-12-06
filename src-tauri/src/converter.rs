@@ -204,7 +204,14 @@ fn find_soffice() -> Option<PathBuf> {
 }
 
 fn find_ffmpeg() -> Option<String> {
-    if Command::new("ffmpeg").arg("-version").output().is_ok() {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.arg("-version");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if cmd.output().is_ok() {
         return Some("ffmpeg".into());
     }
     let common = [
@@ -255,8 +262,10 @@ fn convert_word_to_pdf(input: &Path, output: &Path) -> Result<String, String> {
              $d.SaveAs([ref]'{out_str}', [ref]17); $d.Close($false); }} \
              finally {{ $w.Quit(); }}"
         );
+        use std::os::windows::process::CommandExt;
         if let Ok(status) = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps])
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(0x0800_0000)
             .status()
         {
             if status.success() && output.exists() {

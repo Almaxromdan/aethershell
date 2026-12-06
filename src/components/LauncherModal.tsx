@@ -21,7 +21,7 @@ interface LauncherModalProps {
 
 const HINTS = [
   "= sqrt(144)*5",
-  "var(--accent)",
+  "#d4d4d8",
   "timer 5m",
   "10 km a mi",
   "? tauri v2",
@@ -45,6 +45,9 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
 
   useEffect(() => {
     inputRef.current?.focus();
+    const onFocus = () => inputRef.current?.focus();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   }, []);
 
   useEffect(() => {

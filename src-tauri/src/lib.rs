@@ -13,8 +13,9 @@ use files_ops::{
     preview_downloads_organize, BatchRenameRule, DiskAnalysis, OrganizePlan, RenamePreviewItem,
 };
 use island_info::{
-    get_island_live_state, get_system_volume, read_bluetooth_batteries, read_media_thumbnail,
-    seek_media, send_media_control, set_system_volume, BluetoothBattery, IslandLiveState,
+    empty_media, get_system_volume, new_island_cache, read_bluetooth_batteries, seek_media,
+    send_media_control, set_system_volume, spawn_island_background_worker, BluetoothBattery,
+    IslandLiveState, PowerBatteryInfo, SharedIslandCache,
 };
 use launcher::{query_launcher, LauncherResult};
 use std::fs;
@@ -34,20 +35,32 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use win_shell::{
     capture_windows, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
     is_taskbar_hidden, launch_system_target, restore_taskbar, restore_taskbar_if_hidden,
-    restore_windows, set_fast_boot, ShellIntegrationStatus, WindowGeometry, WindowLayoutSnapshot,
+    restore_windows, set_fast_boot, set_topmost_rect_no_activate, ShellIntegrationStatus,
+    WindowGeometry, WindowLayoutSnapshot,
 };
 
 struct AppRuntimeState {
     launched_fast_boot: bool,
-    low_power_override: AtomicBool,
+    low_power_override: Arc<AtomicBool>,
+    auto_hide_fullscreen: Arc<AtomicBool>,
     last_organize_moves: Mutex<Vec<(String, String)>>,
+    spotlight_payload: Mutex<SpotlightOpenPayload>,
     layouts_file: PathBuf,
 }
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct SpotlightOpenPayload {
     module: String,
     dropped_files: Vec<String>,
+}
+
+impl Default for SpotlightOpenPayload {
+    fn default() -> Self {
+        Self {
+            module: "launcher".into(),
+            dropped_files: Vec::new(),
+        }
+    }
 }
 
 static ISLAND_EDGE: AtomicU8 = AtomicU8::new(0); // 0 top, 1 bottom, 2 left, 3 right
@@ -64,10 +77,10 @@ fn set_island_geometry(mode: String, edge: String, app: AppHandle) -> Result<(),
 fn island_dims(mode: &str, edge: &str) -> (f64, f64) {
     let vertical = edge == "left" || edge == "right";
     match (mode, vertical) {
-        ("expanded", false) => (580.0, 330.0),
-        ("expanded", true) => (470.0, 430.0),
+        ("expanded", false) => (580.0, 326.0),
+        ("expanded", true) => (460.0, 420.0),
         (_, false) => (320.0, 40.0),
-        (_, true) => (44.0, 210.0),
+        (_, true) => (44.0, 200.0),
     }
 }
 
@@ -86,10 +99,6 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
         .map_err(|e| e.to_string())?
         .or_else(|| window.primary_monitor().ok().flatten());
 
-    window
-        .set_size(Size::Logical(LogicalSize::new(logical_w, logical_h)))
-        .map_err(|e| e.to_string())?;
-
     if let Some(mon) = monitor {
         let scale = mon.scale_factor();
         let mon_pos = mon.position();
@@ -106,8 +115,23 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
             3 => (mon_pos.x + mw - phys_w, cy),
             _ => (cx, mon_pos.y),
         };
+
+        #[cfg(windows)]
+        if let Ok(hwnd) = window.hwnd() {
+            if set_topmost_rect_no_activate(hwnd.0 as isize, x, y, phys_w, phys_h) {
+                return Ok(());
+            }
+        }
+
+        window
+            .set_size(Size::Logical(LogicalSize::new(logical_w, logical_h)))
+            .map_err(|e| e.to_string())?;
         window
             .set_position(PhysicalPosition::new(x, y))
+            .map_err(|e| e.to_string())?;
+    } else {
+        window
+            .set_size(Size::Logical(LogicalSize::new(logical_w, logical_h)))
             .map_err(|e| e.to_string())?;
     }
 
@@ -115,36 +139,62 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
 }
 
 #[tauri::command]
-fn seek_media_position(seconds: f64) -> Result<(), String> {
-    seek_media(seconds)
+async fn seek_media_position(seconds: f64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || seek_media(seconds))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_media_thumbnail() -> Option<String> {
-    read_media_thumbnail()
+fn get_media_thumbnail(cache: State<'_, SharedIslandCache>) -> Option<String> {
+    cache.read().ok().and_then(|g| g.thumbnail.clone())
 }
 
 #[tauri::command]
-fn get_system_volume_level() -> Result<f32, String> {
-    get_system_volume()
+async fn get_system_volume_level() -> Result<f32, String> {
+    tauri::async_runtime::spawn_blocking(get_system_volume)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn set_system_volume_level(level: f32) -> Result<(), String> {
-    set_system_volume(level)
+async fn set_system_volume_level(level: f32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_system_volume(level))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_bluetooth_batteries() -> Vec<BluetoothBattery> {
-    read_bluetooth_batteries()
+async fn get_bluetooth_batteries() -> Vec<BluetoothBattery> {
+    tauri::async_runtime::spawn_blocking(read_bluetooth_batteries)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_spotlight_payload(state: State<'_, AppRuntimeState>) -> SpotlightOpenPayload {
+    state
+        .spotlight_payload
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
 fn open_spotlight_module(
     module: String,
     dropped_files: Option<Vec<String>>,
+    state: State<'_, AppRuntimeState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    let payload = SpotlightOpenPayload {
+        module: module.clone(),
+        dropped_files: dropped_files.unwrap_or_default(),
+    };
+    if let Ok(mut guard) = state.spotlight_payload.lock() {
+        *guard = payload.clone();
+    }
+
     if let Some(win) = app.get_webview_window("spotlight") {
         let (w, h) = if module == "launcher" {
             (680.0_f64, 460.0_f64)
@@ -157,14 +207,7 @@ fn open_spotlight_module(
         let _ = win.center();
         let _ = win.show();
         let _ = win.set_focus();
-        let _ = app.emit_to(
-            "spotlight",
-            "aether://open-spotlight",
-            SpotlightOpenPayload {
-                module,
-                dropped_files: dropped_files.unwrap_or_default(),
-            },
-        );
+        let _ = app.emit_to("spotlight", "aether://open-spotlight", payload);
     }
     Ok(())
 }
@@ -183,18 +226,36 @@ fn sync_shell_event(event_name: String, payload: serde_json::Value, app: AppHand
 }
 
 #[tauri::command]
-fn purge_ram(monitor: State<'_, MonitorState>) -> RamPurgeReport {
-    purge_ram_memory(&monitor)
+async fn purge_ram(monitor: State<'_, Arc<MonitorState>>) -> Result<RamPurgeReport, String> {
+    let mon = monitor.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || purge_ram_memory(&mon))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_island_live() -> IslandLiveState {
-    get_island_live_state()
+fn get_island_live(cache: State<'_, SharedIslandCache>) -> IslandLiveState {
+    if let Ok(guard) = cache.read() {
+        if let Some(ref live) = guard.live {
+            return live.clone();
+        }
+    }
+    IslandLiveState {
+        media: empty_media(),
+        power: PowerBatteryInfo {
+            has_battery: false,
+            battery_percent: 100,
+            is_charging: true,
+            device_label: "Windows 11".into(),
+        },
+    }
 }
 
 #[tauri::command]
-fn control_media(action: String) -> Result<(), String> {
-    send_media_control(&action)
+async fn control_media(action: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || send_media_control(&action))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -203,7 +264,17 @@ fn get_shell_status(state: State<'_, AppRuntimeState>) -> ShellIntegrationStatus
         taskbar_hidden: is_taskbar_hidden(),
         fast_boot_enabled: is_fast_boot_enabled(),
         launched_fast_boot: state.launched_fast_boot,
-        fullscreen_or_game_detected: detect_fullscreen_or_game(),
+        fullscreen_or_game_detected: FS_ACTIVE.load(Ordering::Relaxed),
+    }
+}
+
+#[tauri::command]
+fn set_auto_hide_fullscreen(enabled: bool, state: State<'_, AppRuntimeState>, app: AppHandle) {
+    state.auto_hide_fullscreen.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.show();
+        }
     }
 }
 
@@ -222,9 +293,10 @@ fn set_fast_boot_mode(enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn set_profile_power_mode(profile: String, state: State<'_, AppRuntimeState>) {
+fn set_profile_power_mode(profile: String, state: State<'_, AppRuntimeState>, app: AppHandle) {
     let is_light = profile == "game" || profile == "focus";
     state.low_power_override.store(is_light, Ordering::SeqCst);
+    let _ = app.emit("aether://profile-changed", profile);
 }
 
 #[tauri::command]
@@ -236,12 +308,20 @@ fn restore_windows_shell(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_system_snapshot(
-    monitor: State<'_, MonitorState>,
+async fn get_system_snapshot(
+    full_processes: Option<bool>,
+    monitor: State<'_, Arc<MonitorState>>,
     runtime: State<'_, AppRuntimeState>,
-) -> SystemSnapshot {
-    let light = runtime.low_power_override.load(Ordering::SeqCst) || detect_fullscreen_or_game();
-    capture_system_snapshot(&monitor, light)
+) -> Result<SystemSnapshot, String> {
+    let mon = monitor.inner().clone();
+    let light = if full_processes.unwrap_or(false) {
+        false
+    } else {
+        runtime.low_power_override.load(Ordering::Relaxed) || FS_ACTIVE.load(Ordering::Relaxed)
+    };
+    tauri::async_runtime::spawn_blocking(move || capture_system_snapshot(&mon, light))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -250,30 +330,38 @@ fn search_launcher(query: String) -> Vec<LauncherResult> {
 }
 
 #[tauri::command]
-fn run_launcher_shell_command(cmd: String) -> Result<String, String> {
-    #[cfg(windows)]
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-Command", &cmd])
-        .output()
-        .map_err(|e| format!("Error al ejecutar: {e}"))?;
+async fn run_launcher_shell_command(cmd: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let out = {
+            use std::os::windows::process::CommandExt;
+            Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+                .creation_flags(0x0800_0000)
+                .output()
+                .map_err(|e| format!("Error al ejecutar: {e}"))?
+        };
 
-    #[cfg(not(windows))]
-    let out = Command::new("sh")
-        .args(["-c", &cmd])
-        .output()
-        .map_err(|e| format!("Error al ejecutar: {e}"))?;
+        #[cfg(not(windows))]
+        let out = Command::new("sh")
+            .args(["-c", &cmd])
+            .output()
+            .map_err(|e| format!("Error al ejecutar: {e}"))?;
 
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if out.status.success() {
-        Ok(if stdout.is_empty() {
-            "Comando ejecutado correctamente.".into()
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if out.status.success() {
+            Ok(if stdout.is_empty() {
+                "Comando ejecutado correctamente.".into()
+            } else {
+                stdout
+            })
         } else {
-            stdout
-        })
-    } else {
-        Err(if stderr.is_empty() { stdout } else { stderr })
-    }
+            Err(if stderr.is_empty() { stdout } else { stderr })
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -282,9 +370,16 @@ fn launch_app_target(target: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_clipboard_history(store: State<'_, Arc<ClipboardStore>>) -> Vec<ClipboardEntry> {
-    let _ = store.poll_system_clipboard();
-    store.list()
+async fn get_clipboard_history(
+    store: State<'_, Arc<ClipboardStore>>,
+) -> Result<Vec<ClipboardEntry>, String> {
+    let cb = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = cb.poll_system_clipboard();
+        cb.list()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -303,49 +398,66 @@ fn clear_clipboard_unpinned(store: State<'_, Arc<ClipboardStore>>) -> Vec<Clipbo
 }
 
 #[tauri::command]
-fn copy_plain_text(text: String, store: State<'_, Arc<ClipboardStore>>) -> Result<(), String> {
-    copy_plain_text_to_system(&text)?;
-    let _ = store.record_text(text);
-    Ok(())
+async fn copy_plain_text(
+    text: String,
+    store: State<'_, Arc<ClipboardStore>>,
+) -> Result<(), String> {
+    let cb = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        copy_plain_text_to_system(&text)?;
+        let _ = cb.record_text(text);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_converter_capabilities() -> ConverterCapabilities {
-    check_capabilities()
+async fn get_converter_capabilities() -> Result<ConverterCapabilities, String> {
+    tauri::async_runtime::spawn_blocking(check_capabilities)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn convert_offline_file(
+async fn convert_offline_file(
     input_path: String,
     target_format: String,
 ) -> Result<ConversionResult, String> {
-    convert_file_offline(&input_path, &target_format)
+    tauri::async_runtime::spawn_blocking(move || {
+        convert_file_offline(&input_path, &target_format)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn preview_rename_batch(
-    paths: Vec<String>,
-    rule: BatchRenameRule,
-) -> Vec<RenamePreviewItem> {
+fn preview_rename_batch(paths: Vec<String>, rule: BatchRenameRule) -> Vec<RenamePreviewItem> {
     preview_batch_rename(&paths, &rule)
 }
 
 #[tauri::command]
-fn execute_rename_batch(items: Vec<RenamePreviewItem>) -> Result<usize, String> {
-    apply_batch_rename(&items)
+async fn execute_rename_batch(items: Vec<RenamePreviewItem>) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || apply_batch_rename(&items))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn preview_downloads(custom_dir: Option<String>) -> Result<OrganizePlan, String> {
-    preview_downloads_organize(custom_dir.as_deref())
+async fn preview_downloads(custom_dir: Option<String>) -> Result<OrganizePlan, String> {
+    tauri::async_runtime::spawn_blocking(move || preview_downloads_organize(custom_dir.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn execute_downloads_organize(
+async fn execute_downloads_organize(
     plan: OrganizePlan,
     runtime: State<'_, AppRuntimeState>,
 ) -> Result<usize, String> {
-    let moved = apply_downloads_organize(&plan)?;
+    let moved = tauri::async_runtime::spawn_blocking(move || apply_downloads_organize(&plan))
+        .await
+        .map_err(|e| e.to_string())??;
     let count = moved.len();
     if let Ok(mut guard) = runtime.last_organize_moves.lock() {
         *guard = moved;
@@ -372,13 +484,17 @@ fn undo_downloads_organize(runtime: State<'_, AppRuntimeState>) -> Result<usize,
 }
 
 #[tauri::command]
-fn analyze_disk(dir_path: Option<String>) -> Result<DiskAnalysis, String> {
-    analyze_disk_space(dir_path.as_deref())
+async fn analyze_disk(dir_path: Option<String>) -> Result<DiskAnalysis, String> {
+    tauri::async_runtime::spawn_blocking(move || analyze_disk_space(dir_path.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn list_open_windows() -> Vec<WindowGeometry> {
-    capture_windows()
+async fn list_open_windows() -> Result<Vec<WindowGeometry>, String> {
+    tauri::async_runtime::spawn_blocking(capture_windows)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn read_saved_layouts(path: &std::path::Path) -> Vec<WindowLayoutSnapshot> {
@@ -438,7 +554,6 @@ fn apply_window_layout(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Safety net: always restore Windows 11 taskbar on unexpected panic
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_taskbar_if_hidden();
@@ -452,7 +567,16 @@ pub fn run() {
     let layouts_file = data_dir.join("window_layouts.json");
 
     let clipboard_store = Arc::new(ClipboardStore::default());
-    let monitor_state = MonitorState::default();
+    let monitor_state = Arc::new(MonitorState::default());
+    let island_cache = new_island_cache();
+    let low_power_flag = Arc::new(AtomicBool::new(false));
+    let auto_hide_flag = Arc::new(AtomicBool::new(true));
+
+    // Spawn dedicated MTA worker for SMTC media & battery (never blocks UI thread)
+    spawn_island_background_worker(island_cache.clone(), low_power_flag.clone());
+
+    let low_power_for_runtime = low_power_flag.clone();
+    let auto_hide_for_runtime = auto_hide_flag.clone();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -460,6 +584,15 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
+                        let payload = SpotlightOpenPayload {
+                            module: "launcher".into(),
+                            dropped_files: Vec::new(),
+                        };
+                        if let Some(st) = app.try_state::<AppRuntimeState>() {
+                            if let Ok(mut guard) = st.spotlight_payload.lock() {
+                                *guard = payload.clone();
+                            }
+                        }
                         if let Some(win) = app.get_webview_window("spotlight") {
                             let is_vis = win.is_visible().unwrap_or(false);
                             if is_vis {
@@ -469,14 +602,7 @@ pub fn run() {
                                 let _ = win.center();
                                 let _ = win.show();
                                 let _ = win.set_focus();
-                                let _ = app.emit_to(
-                                    "spotlight",
-                                    "aether://open-spotlight",
-                                    SpotlightOpenPayload {
-                                        module: "launcher".into(),
-                                        dropped_files: Vec::new(),
-                                    },
-                                );
+                                let _ = app.emit_to("spotlight", "aether://open-spotlight", payload);
                             }
                         }
                     }
@@ -485,69 +611,72 @@ pub fn run() {
         )
         .manage(AppRuntimeState {
             launched_fast_boot,
-            low_power_override: AtomicBool::new(false),
+            low_power_override: low_power_for_runtime,
+            auto_hide_fullscreen: auto_hide_for_runtime,
             last_organize_moves: Mutex::new(Vec::new()),
+            spotlight_payload: Mutex::new(SpotlightOpenPayload::default()),
             layouts_file,
         })
         .manage(clipboard_store.clone())
         .manage(monitor_state)
+        .manage(island_cache)
         .setup(move |app| {
-            // Position floating Dynamic Island at top-center of primary monitor
             if let Some(win) = app.get_webview_window("main") {
                 let _ = position_island_window(&win, "compact", "top");
             }
 
-            // Safely hide native Windows 11 taskbar (reversible)
-            hide_taskbar();
-
-            // Register global Alt+Space shortcut
             let _ = app.global_shortcut().register("Alt+Space");
 
-            // Lightweight background loop for fullscreen/game detection & clipboard sequence polling
             let handle = app.handle().clone();
             let cb_ref = clipboard_store.clone();
+            let auto_hide_worker = auto_hide_flag.clone();
+            let low_power_worker = low_power_flag.clone();
+
             std::thread::spawn(move || {
-                let mut was_paused = false;
+                let mut was_fs = false;
                 loop {
-                    let fullscreen_busy = detect_fullscreen_or_game();
-                    if fullscreen_busy != was_paused {
-                        was_paused = fullscreen_busy;
-                        FS_ACTIVE.store(fullscreen_busy, Ordering::SeqCst);
-                        if let Some(w) = handle.get_webview_window("main") {
-                            if fullscreen_busy {
-                                let _ = w.hide();
-                            } else {
-                                let _ = w.show();
+                    let fs_now = detect_fullscreen_or_game();
+                    if fs_now != was_fs {
+                        was_fs = fs_now;
+                        FS_ACTIVE.store(fs_now, Ordering::SeqCst);
+                        low_power_worker.store(fs_now, Ordering::Relaxed);
+                        if auto_hide_worker.load(Ordering::Relaxed) {
+                            if let Some(w) = handle.get_webview_window("main") {
+                                if fs_now {
+                                    let _ = w.hide();
+                                } else {
+                                    let _ = w.show();
+                                }
                             }
                         }
-                        let _ = handle.emit("aether://power-mode", fullscreen_busy);
+                        let _ = handle.emit("aether://power-mode", fs_now);
                     }
 
-                    if !fullscreen_busy {
+                    if !fs_now {
                         if let Some(entry) = cb_ref.poll_system_clipboard() {
                             let _ = handle.emit("aether://clipboard-updated", entry);
                         }
                     }
 
-                    // Sleep longer when paused/fullscreen to save CPU and keep PC cool
-                    let sleep_ms = if fullscreen_busy { 2500 } else { 900 };
+                    let sleep_ms = if fs_now { 2200 } else { 950 };
                     std::thread::sleep(Duration::from_millis(sleep_ms));
                 }
             });
 
-            // Smart auto-hide: while a fullscreen app/game is active, the Island stays hidden
-            // and only peeks out when the cursor touches its configured screen edge.
+            // Edge-peek while true fullscreen game/video is active
             let peek_handle = app.handle().clone();
+            let auto_hide_peek = auto_hide_flag.clone();
             std::thread::spawn(move || {
                 let mut peeking = false;
                 let mut last_inside = std::time::Instant::now();
                 loop {
-                    if !FS_ACTIVE.load(Ordering::SeqCst) {
+                    if !FS_ACTIVE.load(Ordering::Relaxed) || !auto_hide_peek.load(Ordering::Relaxed)
+                    {
                         peeking = false;
                         std::thread::sleep(Duration::from_millis(1000));
                         continue;
                     }
-                    std::thread::sleep(Duration::from_millis(200));
+                    std::thread::sleep(Duration::from_millis(220));
                     let Some((cx, cy)) = win_shell::cursor_position() else {
                         continue;
                     };
@@ -561,12 +690,12 @@ pub fn run() {
                     let ms = mon.size();
                     let (mx, my) = (mp.x, mp.y);
                     let (mw, mh) = (ms.width as i32, ms.height as i32);
-                    let band = 2;
-                    let at_edge = match ISLAND_EDGE.load(Ordering::SeqCst) {
-                        1 => cy >= my + mh - band && (cx - (mx + mw / 2)).abs() < 360,
-                        2 => cx <= mx + band && (cy - (my + mh / 2)).abs() < 240,
-                        3 => cx >= mx + mw - band && (cy - (my + mh / 2)).abs() < 240,
-                        _ => cy <= my + band && (cx - (mx + mw / 2)).abs() < 360,
+                    let band = 3;
+                    let at_edge = match ISLAND_EDGE.load(Ordering::Relaxed) {
+                        1 => cy >= my + mh - band && (cx - (mx + mw / 2)).abs() < 340,
+                        2 => cx <= mx + band && (cy - (my + mh / 2)).abs() < 220,
+                        3 => cx >= mx + mw - band && (cy - (my + mh / 2)).abs() < 220,
+                        _ => cy <= my + band && (cx - (mx + mw / 2)).abs() < 340,
                     };
                     if !peeking {
                         if at_edge {
@@ -577,16 +706,16 @@ pub fn run() {
                     } else {
                         let inside = match (win.outer_position(), win.outer_size()) {
                             (Ok(p), Ok(s)) => {
-                                cx >= p.x - 20
-                                    && cx <= p.x + s.width as i32 + 20
-                                    && cy >= p.y - 20
-                                    && cy <= p.y + s.height as i32 + 20
+                                cx >= p.x - 24
+                                    && cx <= p.x + s.width as i32 + 24
+                                    && cy >= p.y - 24
+                                    && cy <= p.y + s.height as i32 + 24
                             }
                             _ => false,
                         };
                         if inside || at_edge {
                             last_inside = std::time::Instant::now();
-                        } else if last_inside.elapsed() > Duration::from_millis(1500) {
+                        } else if last_inside.elapsed() > Duration::from_millis(1600) {
                             let _ = win.hide();
                             peeking = false;
                         }
@@ -602,6 +731,7 @@ pub fn run() {
             get_system_volume_level,
             set_system_volume_level,
             get_bluetooth_batteries,
+            get_spotlight_payload,
             set_island_geometry,
             open_spotlight_module,
             close_spotlight,
@@ -610,6 +740,7 @@ pub fn run() {
             get_island_live,
             control_media,
             get_shell_status,
+            set_auto_hide_fullscreen,
             toggle_taskbar_hidden,
             set_fast_boot_mode,
             set_profile_power_mode,

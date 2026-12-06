@@ -265,6 +265,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                 Inicio rápido (--fast-boot): {shellStatus.fast_boot_enabled ? "Activado" : "Desactivado"}
               </button>
               <button
+                className="btn-ghost"
+                onClick={() =>
+                  onUpdateSettings({
+                    ...settings,
+                    autoHideFullscreen: !settings.autoHideFullscreen,
+                  })
+                }
+              >
+                Auto-ocultar en pantalla completa: {settings.autoHideFullscreen ? "Sí" : "No"}
+              </button>
+              <button
                 className="topbar-btn topbar-btn-restore"
                 style={{ marginLeft: "auto" }}
                 onClick={onRequestRestoreWin11}

@@ -47,8 +47,30 @@ pub fn is_capturable_window(title: &str, width: i32, height: i32, is_own_window:
         "Settings",
         "Configuración",
         "AetherShell",
+        "AetherShell Island",
+        "AetherShell Spotlight",
     ];
     !ignored.iter().any(|&ex| trimmed.eq_ignore_ascii_case(ex))
+}
+
+/// Filters out Windows desktop/shell window classes that cover the monitor without being fullscreen apps.
+pub fn is_desktop_or_shell_class(class_name: &str, proc_name: &str) -> bool {
+    let cls = class_name.trim();
+    let shell_classes = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "Windows.UI.Core.CoreWindow",
+        "XamlExplorerHostIslandWindow",
+        "ForegroundStaging",
+        "MultitaskingViewFrame",
+        "TaskListThumbnailWnd",
+    ];
+    if shell_classes.iter().any(|&c| cls.eq_ignore_ascii_case(c)) {
+        return true;
+    }
+    proc_name.trim().eq_ignore_ascii_case("explorer.exe")
 }
 
 #[cfg(windows)]
@@ -56,8 +78,9 @@ mod platform {
     use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
-    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, RECT, TRUE};
+    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, POINT, RECT, TRUE};
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -65,23 +88,41 @@ mod platform {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Shell::{
-        SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-        QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-        SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-        SW_SHOW,
+        EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+        GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow,
+        GWL_STYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+        SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WS_CAPTION,
     };
     use winreg::enums::*;
     use winreg::RegKey;
 
     const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE_NAME: &str = "AetherShell";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    pub fn set_topmost_rect_no_activate(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i32) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd_raw as HWND,
+                HWND_TOPMOST,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) != 0
+        }
     }
 
     pub fn hide_taskbar() -> bool {
@@ -125,8 +166,6 @@ mod platform {
     }
 
     pub fn cursor_position() -> Option<(i32, i32)> {
-        use windows_sys::Win32::Foundation::POINT;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
         unsafe {
             let mut p = POINT { x: 0, y: 0 };
             if GetCursorPos(&mut p) != 0 {
@@ -169,27 +208,47 @@ mod platform {
         }
     }
 
+    fn get_window_class_name(hwnd: HWND) -> String {
+        unsafe {
+            let mut buf = [0u16; 128];
+            let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            }
+        }
+    }
+
     pub fn detect_fullscreen_or_game() -> bool {
         unsafe {
             let mut state = 0i32;
-            if SHQueryUserNotificationState(&mut state) == 0 {
-                if state == QUNS_RUNNING_D3D_FULL_SCREEN
-                    || state == QUNS_BUSY
-                    || state == QUNS_PRESENTATION_MODE
-                {
-                    return true;
-                }
+            if SHQueryUserNotificationState(&mut state) == 0
+                && state == QUNS_RUNNING_D3D_FULL_SCREEN
+            {
+                return true;
             }
 
             let fg = GetForegroundWindow();
-            if fg.is_null() {
+            if fg.is_null() || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 || IsZoomed(fg) != 0 {
                 return false;
             }
 
-            // Ignore our own process window
             let mut pid = 0u32;
             GetWindowThreadProcessId(fg, &mut pid);
-            if pid == std::process::id() {
+            if pid == 0 || pid == std::process::id() {
+                return false;
+            }
+
+            let cls = get_window_class_name(fg);
+            let proc_name = get_process_name(fg);
+            if is_desktop_or_shell_class(&cls, &proc_name) {
+                return false;
+            }
+
+            // Must be borderless (no WS_CAPTION) to be a true fullscreen video/game
+            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+            if (style & WS_CAPTION) != 0 {
                 return false;
             }
 
@@ -210,12 +269,10 @@ mod platform {
             }
 
             let mr = mon_info.rcMonitor;
-            let covers_monitor = win_rect.left <= mr.left
+            win_rect.left <= mr.left
                 && win_rect.top <= mr.top
                 && win_rect.right >= mr.right
-                && win_rect.bottom >= mr.bottom;
-
-            covers_monitor && IsZoomed(fg) == 0
+                && win_rect.bottom >= mr.bottom
         }
     }
 
@@ -337,7 +394,6 @@ mod platform {
             "browser" => ("cmd.exe", vec!["/c", "start", "", "https://"]),
             "lock" => ("rundll32.exe", vec!["user32.dll,LockWorkStation"]),
             _ => {
-                // Allow launching a known URL or shell command safely via cmd /c start
                 if target.starts_with("http://") || target.starts_with("https://") {
                     ("cmd.exe", vec!["/c", "start", "", target])
                 } else {
@@ -348,6 +404,7 @@ mod platform {
 
         Command::new(prog)
             .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("No se pudo abrir {target}: {e}"))?;
         Ok(format!("Iniciado: {target}"))
@@ -358,6 +415,9 @@ mod platform {
 mod platform {
     use super::*;
 
+    pub fn set_topmost_rect_no_activate(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) -> bool {
+        false
+    }
     pub fn hide_taskbar() -> bool {
         false
     }
@@ -394,7 +454,7 @@ mod platform {
 pub use platform::{
     capture_windows, cursor_position, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
     is_taskbar_hidden, launch_system_target, restore_taskbar, restore_taskbar_if_hidden,
-    restore_windows, set_fast_boot,
+    restore_windows, set_fast_boot, set_topmost_rect_no_activate,
 };
 
 #[cfg(test)]
@@ -406,6 +466,7 @@ mod tests {
         assert!(!is_capturable_window("", 800, 600, false));
         assert!(!is_capturable_window("Program Manager", 1920, 1080, false));
         assert!(!is_capturable_window("AetherShell", 1440, 900, false));
+        assert!(!is_capturable_window("AetherShell Island", 320, 40, false));
         assert!(!is_capturable_window("Mi Editor", 1440, 900, true));
         assert!(!is_capturable_window("Mini", 50, 50, false));
         assert!(is_capturable_window(
@@ -414,5 +475,13 @@ mod tests {
             800,
             false
         ));
+    }
+
+    #[test]
+    fn excludes_desktop_shell_classes_from_fullscreen_detection() {
+        assert!(is_desktop_or_shell_class("Progman", "explorer.exe"));
+        assert!(is_desktop_or_shell_class("WorkerW", "explorer.exe"));
+        assert!(is_desktop_or_shell_class("CustomHost", "Explorer.exe"));
+        assert!(!is_desktop_or_shell_class("Chrome_WidgetWin_1", "chrome.exe"));
     }
 }

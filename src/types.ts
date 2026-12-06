@@ -16,6 +16,7 @@ export interface AppSettings {
   edge: IslandEdge;
   glassOpacity: number;
   autoPurgeRam: boolean;
+  autoHideFullscreen: boolean;
   tabOrder: IslandTab[];
   hiddenTabs: IslandTab[];
 }

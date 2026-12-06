@@ -66,6 +66,10 @@ export async function pickDirectory(): Promise<string | null> {
 export const api = {
   setIslandGeometry: (mode: IslandMode, edge: IslandEdge) =>
     safeInvoke<void>("set_island_geometry", { mode, edge }),
+  getSpotlightPayload: () =>
+    safeInvoke<{ module: string; dropped_files: string[] }>("get_spotlight_payload"),
+  setAutoHideFullscreen: (enabled: boolean) =>
+    safeInvoke<void>("set_auto_hide_fullscreen", { enabled }),
   seekMedia: (seconds: number) =>
     safeInvoke<void>("seek_media_position", { seconds }),
   getMediaThumbnail: () => safeInvoke<string | null>("get_media_thumbnail"),
@@ -91,7 +95,8 @@ export const api = {
   setProfilePowerMode: (profile: string) =>
     safeInvoke<void>("set_profile_power_mode", { profile }),
   restoreWindowsShell: () => safeInvoke<void>("restore_windows_shell"),
-  getSystemSnapshot: () => safeInvoke<SystemSnapshot>("get_system_snapshot"),
+  getSystemSnapshot: (fullProcesses = false) =>
+    safeInvoke<SystemSnapshot>("get_system_snapshot", { fullProcesses }),
   searchLauncher: (query: string) =>
     safeInvoke<LauncherResult[]>("search_launcher", { query }),
   runLauncherCommand: (cmd: string) =>
