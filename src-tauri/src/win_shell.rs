@@ -677,7 +677,7 @@ mod platform {
         unsafe {
             EnumWindows(Some(cb), &mut ctx as *mut DockCtx as LPARAM);
         }
-        ctx.items.truncate(12);
+        ctx.items.truncate(28);
         ctx.items
     }
 

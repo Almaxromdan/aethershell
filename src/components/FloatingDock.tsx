@@ -5,20 +5,32 @@ import {
   Command,
   Folder,
   Globe,
-  Power,
   Settings,
   Terminal,
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { api, isTauriEnv } from "../lib/tauri";
-import type { DockWindowItem, PowerBatteryInfo } from "../types";
+import { api, isTauriEnv, safeListen } from "../lib/tauri";
+import type { AppSettings, DockWindowItem, PowerBatteryInfo } from "../types";
 
 interface FloatingDockProps {
   timeFormatted: string;
   isMuted: boolean;
   onToggleMute: () => void;
   onOpenModule: (mod: "launcher" | "settings" | "restore") => void;
+}
+
+function readSeparateDockActive(): boolean {
+  try {
+    const raw = localStorage.getItem("aethershell.settings.v1");
+    if (!raw) return false; // unifiedBar defaults to true
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const dockEnabled = parsed.dockEnabled ?? true;
+    const unifiedBar = parsed.unifiedBar ?? true;
+    return dockEnabled && !unifiedBar;
+  } catch {
+    return false;
+  }
 }
 
 export const FloatingDock: React.FC<FloatingDockProps> = ({
@@ -29,10 +41,21 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
 }) => {
   const [windows, setWindows] = useState<DockWindowItem[]>([]);
   const [power, setPower] = useState<PowerBatteryInfo | null>(null);
+  const [dockActive, setDockActive] = useState<boolean>(() => readSeparateDockActive());
   const lastWidthRef = useRef<number>(0);
 
   useEffect(() => {
-    if (!isTauriEnv()) return;
+    let unlisten: (() => void) | undefined;
+    safeListen<AppSettings>("aether://settings-changed", (next) => {
+      setDockActive(Boolean(next?.dockEnabled) && !Boolean(next?.unifiedBar));
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => unlisten?.();
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriEnv() || !dockActive) return;
     let cancelled = false;
 
     const pollWindows = () => {
@@ -41,12 +64,13 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
         .then((list) => {
           if (cancelled) return;
           setWindows(list);
-          const base = 420;
+          const screenMax = Math.min(1680, Math.floor((window.screen?.availWidth || 1920) * 0.88));
+          const base = 390;
           const appsWidth = list.length > 0 ? list.length * 42 : 110;
-          const dynamicWidth = Math.min(1080, Math.max(500, base + appsWidth));
+          const dynamicWidth = Math.min(screenMax, Math.max(520, base + appsWidth));
           if (dynamicWidth !== lastWidthRef.current) {
             lastWidthRef.current = dynamicWidth;
-            api.setDockMode(true, dynamicWidth).catch(() => {});
+            api.resizeDockWindow(dynamicWidth).catch(() => {});
           }
         })
         .catch(() => {});
@@ -63,14 +87,14 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
 
     pollWindows();
     pollPower();
-    const winTimer = window.setInterval(pollWindows, 1400);
+    const winTimer = window.setInterval(pollWindows, 2000);
     const pwrTimer = window.setInterval(pollPower, 8000);
     return () => {
       cancelled = true;
       window.clearInterval(winTimer);
       window.clearInterval(pwrTimer);
     };
-  }, []);
+  }, [dockActive]);
 
   const shortDate = new Intl.DateTimeFormat("es-ES", {
     day: "2-digit",
@@ -142,7 +166,7 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
 
         <span className="dock-sep" />
 
-        {/* Right: System Tray (Battery, Mute, Clock/Date, Settings, Restore Win11) */}
+        {/* Right: System Tray (Battery, Mute, Clock/Date, Settings) */}
         {power?.has_battery && (
           <span
             className="dock-tray-pill mono"
@@ -169,13 +193,6 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           title="Configuración de AetherShell"
         >
           <Settings size={15} />
-        </button>
-        <button
-          className="dock-btn dock-btn-restore"
-          onClick={() => onOpenModule("restore")}
-          title="Restaurar barra clásica de Windows 11"
-        >
-          <Power size={15} />
         </button>
       </div>
     </div>

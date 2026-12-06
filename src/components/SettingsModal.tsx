@@ -298,6 +298,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() =>
                   onUpdateSettings({
                     ...settings,
+                    unifiedBar: !settings.unifiedBar,
+                  })
+                }
+              >
+                Barra y Isla unificadas abajo: {settings.unifiedBar ? "Activada (1 ventana)" : "Separadas"}
+              </button>
+              <button
+                className="btn-ghost"
+                onClick={() =>
+                  onUpdateSettings({
+                    ...settings,
                     autoHideFullscreen: !settings.autoHideFullscreen,
                   })
                 }

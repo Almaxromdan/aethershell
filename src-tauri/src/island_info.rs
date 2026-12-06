@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaNowPlaying {
     pub has_session: bool,
     pub is_playing: bool,
@@ -17,7 +17,7 @@ pub struct MediaNowPlaying {
     pub can_seek: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PowerBatteryInfo {
     pub has_battery: bool,
     pub battery_percent: u8,
@@ -25,7 +25,7 @@ pub struct PowerBatteryInfo {
     pub device_label: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IslandLiveState {
     pub media: MediaNowPlaying,
     pub power: PowerBatteryInfo,
@@ -121,27 +121,38 @@ pub fn spawn_island_background_worker(cache: SharedIslandCache, low_power: Arc<A
                     smtc_mgr
                         .as_ref()
                         .and_then(platform::read_thumbnail_from_manager)
+                        .or_else(|| platform::fallback_media_thumbnail(&media.source_app))
                 } else {
                     None
                 };
                 #[cfg(not(windows))]
                 let fetched_thumb: Option<String> = None;
 
-                if let Ok(mut guard) = cache.write() {
-                    if !media.has_session {
-                        guard.track_key.clear();
-                        guard.thumbnail = None;
-                    } else if need_thumb {
-                        guard.track_key = new_key;
-                        guard.thumbnail = fetched_thumb;
+                let next_live = IslandLiveState { media, power };
+                let unchanged = !need_thumb
+                    && cache
+                        .read()
+                        .ok()
+                        .and_then(|g| g.live.as_ref().map(|prev| *prev == next_live))
+                        .unwrap_or(false);
+
+                if !unchanged {
+                    if let Ok(mut guard) = cache.write() {
+                        if !next_live.media.has_session {
+                            guard.track_key.clear();
+                            guard.thumbnail = None;
+                        } else if need_thumb {
+                            guard.track_key = new_key;
+                            guard.thumbnail = fetched_thumb;
+                        }
+                        guard.live = Some(next_live);
                     }
-                    guard.live = Some(IslandLiveState { media, power });
                 }
 
                 let sleep_ms = if low_power.load(Ordering::Relaxed) {
                     2500
                 } else {
-                    950
+                    1200
                 };
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
@@ -428,9 +439,20 @@ mod platform {
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
-        VK_MEDIA_PREV_TRACK,
+        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_MEDIA_NEXT_TRACK,
+        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
     };
+
+    static SMTC_COOLDOWN_UNTIL: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn now_epoch_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
 
     pub fn init_winrt_mta() {
         unsafe {
@@ -460,9 +482,25 @@ mod platform {
     }
 
     pub fn acquire_smtc_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+        let now = now_epoch_secs();
+        if now < SMTC_COOLDOWN_UNTIL.load(Ordering::Relaxed) {
+            return None;
+        }
         init_winrt_mta();
-        let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
-        await_async!(op, 350)
+        let op = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
+            Ok(op) => op,
+            Err(_) => {
+                SMTC_COOLDOWN_UNTIL.store(now_epoch_secs() + 30, Ordering::Relaxed);
+                return None;
+            }
+        };
+        let mgr = await_async!(op, 350);
+        if mgr.is_none() {
+            SMTC_COOLDOWN_UNTIL.store(now_epoch_secs() + 30, Ordering::Relaxed);
+        } else {
+            SMTC_COOLDOWN_UNTIL.store(0, Ordering::Relaxed);
+        }
+        mgr
     }
 
     fn pick_session(
@@ -794,6 +832,181 @@ mod platform {
         Some(image_data_url(&buf))
     }
 
+    fn find_process_exe_path_by_app(source_app: &str) -> Option<String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, TRUE};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+        };
+
+        struct Ctx {
+            target_lower: String,
+            exe_path: Option<String>,
+        }
+
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) == 0 {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return TRUE;
+            }
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if handle.is_null() {
+                return TRUE;
+            }
+            let mut buf = vec![0u16; 320];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return TRUE;
+            }
+            let full_path = String::from_utf16_lossy(&buf[..size as usize]);
+            let file_name = std::path::Path::new(&full_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let stem = file_name.trim_end_matches(".exe");
+            let ctx = &mut *(lparam as *mut Ctx);
+            if stem == ctx.target_lower || file_name == ctx.target_lower {
+                ctx.exe_path = Some(full_path);
+                return FALSE;
+            }
+            TRUE
+        }
+
+        let target_lower = source_app.trim().to_lowercase();
+        if target_lower.is_empty() {
+            return None;
+        }
+        let mut ctx = Ctx {
+            target_lower,
+            exe_path: None,
+        };
+        unsafe {
+            EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
+        }
+        ctx.exe_path
+    }
+
+    fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
+        use std::collections::HashMap;
+        use std::io::Cursor;
+        use std::sync::{Mutex, OnceLock};
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+
+        static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+        let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(cached) = guard.get(exe_path) {
+                return cached.clone();
+            }
+        }
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ExtractIconExW(
+                lpszFile: *const u16,
+                nIconIndex: i32,
+                phiconLarge: *mut HICON,
+                phiconSmall: *mut HICON,
+                nIcons: u32,
+            ) -> u32;
+        }
+
+        let computed = unsafe {
+            let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut hicon: HICON = std::ptr::null_mut();
+            let count = ExtractIconExW(wide.as_ptr(), 0, &mut hicon, std::ptr::null_mut(), 1);
+            if count == 0 || hicon.is_null() {
+                None
+            } else {
+                let mut icon_info: ICONINFO = std::mem::zeroed();
+                let ok_info = GetIconInfo(hicon, &mut icon_info) != 0;
+                let mut out: Option<String> = None;
+                if ok_info && !icon_info.hbmColor.is_null() {
+                    let mut bmp: BITMAP = std::mem::zeroed();
+                    if GetObjectW(
+                        icon_info.hbmColor as _,
+                        std::mem::size_of::<BITMAP>() as i32,
+                        &mut bmp as *mut _ as _,
+                    ) != 0
+                        && bmp.bmWidth > 0
+                        && bmp.bmHeight > 0
+                    {
+                        let w = bmp.bmWidth as u32;
+                        let h = bmp.bmHeight as u32;
+                        let mut bi: BITMAPINFO = std::mem::zeroed();
+                        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                        bi.bmiHeader.biWidth = bmp.bmWidth;
+                        bi.bmiHeader.biHeight = -bmp.bmHeight;
+                        bi.bmiHeader.biPlanes = 1;
+                        bi.bmiHeader.biBitCount = 32;
+                        bi.bmiHeader.biCompression = BI_RGB;
+                        let mut pixels = vec![0u8; (w * h * 4) as usize];
+                        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+                        if !hdc.is_null() {
+                            let rows = GetDIBits(
+                                hdc,
+                                icon_info.hbmColor,
+                                0,
+                                h,
+                                pixels.as_mut_ptr() as _,
+                                &mut bi,
+                                DIB_RGB_COLORS,
+                            );
+                            DeleteDC(hdc);
+                            if rows > 0 {
+                                for px in pixels.chunks_exact_mut(4) {
+                                    px.swap(0, 2);
+                                }
+                                if let Some(img) = image::RgbaImage::from_raw(w, h, pixels) {
+                                    let mut png_bytes = Vec::new();
+                                    if img
+                                        .write_to(
+                                            &mut Cursor::new(&mut png_bytes),
+                                            image::ImageFormat::Png,
+                                        )
+                                        .is_ok()
+                                    {
+                                        out = Some(image_data_url(&png_bytes));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !icon_info.hbmColor.is_null() {
+                    DeleteObject(icon_info.hbmColor as _);
+                }
+                if !icon_info.hbmMask.is_null() {
+                    DeleteObject(icon_info.hbmMask as _);
+                }
+                DestroyIcon(hicon);
+                out
+            }
+        };
+
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(exe_path.to_string(), computed.clone());
+        }
+        computed
+    }
+
+    pub fn fallback_media_thumbnail(source_app: &str) -> Option<String> {
+        let exe_path = find_process_exe_path_by_app(source_app)?;
+        extract_exe_icon_data_url(&exe_path)
+    }
+
     pub fn seek_media(seconds: f64) -> Result<(), String> {
         let mgr = acquire_smtc_manager().ok_or_else(|| "SMTC no disponible".to_string())?;
         let session = pick_session(&mgr).ok_or_else(|| "No hay reproducción activa".to_string())?;
@@ -844,14 +1057,44 @@ mod platform {
         }
 
         let vk = match action {
-            "play_pause" => VK_MEDIA_PLAY_PAUSE as u8,
-            "next" => VK_MEDIA_NEXT_TRACK as u8,
-            "prev" => VK_MEDIA_PREV_TRACK as u8,
+            "play_pause" => VK_MEDIA_PLAY_PAUSE,
+            "next" => VK_MEDIA_NEXT_TRACK,
+            "prev" => VK_MEDIA_PREV_TRACK,
             _ => return Err(format!("Acción multimedia desconocida: {action}")),
         };
         unsafe {
-            keybd_event(vk, 0, 0, 0);
-            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+            let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: scan,
+                            dwFlags: KEYEVENTF_EXTENDEDKEY,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: scan,
+                            dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
         }
         Ok(())
     }
@@ -899,15 +1142,46 @@ mod platform {
 
     pub fn read_bluetooth_batteries() -> Vec<BluetoothBattery> {
         use std::os::windows::process::CommandExt;
+        use std::sync::{Mutex, OnceLock};
+
+        struct BtCache {
+            fetched_at: Option<std::time::Instant>,
+            items: Vec<BluetoothBattery>,
+        }
+
+        static BT_CACHE: OnceLock<Mutex<BtCache>> = OnceLock::new();
+        let cache = BT_CACHE.get_or_init(|| {
+            Mutex::new(BtCache {
+                fetched_at: None,
+                items: Vec::new(),
+            })
+        });
+
+        if let Ok(guard) = cache.lock() {
+            if guard
+                .fetched_at
+                .map(|t| t.elapsed() < Duration::from_secs(120))
+                .unwrap_or(false)
+            {
+                return guard.items.clone();
+            }
+        }
+
         let script = "Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2' -ErrorAction SilentlyContinue; if ($p -and $p.Data -ne $null) { \"$($_.FriendlyName)|$($p.Data)\" } }";
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(0x0800_0000)
             .output();
-        match out {
+        let items = match out {
             Ok(o) => parse_bluetooth_lines(&String::from_utf8_lossy(&o.stdout)),
             Err(_) => Vec::new(),
+        };
+
+        if let Ok(mut guard) = cache.lock() {
+            guard.fetched_at = Some(std::time::Instant::now());
+            guard.items = items.clone();
         }
+        items
     }
 
     pub fn read_power_battery() -> PowerBatteryInfo {

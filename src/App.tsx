@@ -3,8 +3,9 @@ import type { CSSProperties } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Activity,
-  Bell,
+  Battery,
   BatteryCharging,
+  Bell,
   Bluetooth,
   Calendar,
   Check,
@@ -19,6 +20,7 @@ import {
   FileType,
   Folder,
   FolderKanban,
+  Globe,
   Grid,
   MemoryStick,
   Music,
@@ -47,6 +49,7 @@ import type {
   AppSettings,
   BluetoothBattery,
   ClipboardEntry,
+  DockWindowItem,
   IslandLiveState,
   IslandTab,
   ModuleId,
@@ -77,6 +80,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoHideFullscreen: true,
   syncTaskbarTheme: true,
   dockEnabled: true,
+  unifiedBar: true,
   tabOrder: ["media", "dropzone", "system", "calendar", "apps"],
   hiddenTabs: [],
 };
@@ -206,6 +210,7 @@ export function App() {
   const [thumb, setThumb] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<ClipboardEntry[]>([]);
   const [droppedFiles, setDroppedFiles] = useState<string[]>([]);
+  const [dockWindows, setDockWindows] = useState<DockWindowItem[]>([]);
 
   // Media extras
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
@@ -254,7 +259,8 @@ export function App() {
     [activeProfile]
   );
   const lowPowerActive = fullscreenBusy || activeProfile === "game";
-  const vertical = settings.edge === "left" || settings.edge === "right";
+  const unifiedMode = settings.unifiedBar && settings.dockEnabled;
+  const vertical = !unifiedMode && (settings.edge === "left" || settings.edge === "right");
 
   const visibleTabs = useMemo(() => {
     const list = settings.tabOrder.filter((t) => !settings.hiddenTabs.includes(t));
@@ -276,12 +282,19 @@ export function App() {
     api.syncWindowsTaskbarTheme(settings.theme === "light").catch(() => {});
   }, [settings.theme, settings.syncTaskbarTheme, windowRole]);
 
-  // Sync Floating Bubble Dock visibility
+  // Sync Floating Bubble Dock / Unified Bar visibility
   useEffect(() => {
     if (!isTauriEnv() || windowRole !== "main") return;
-    api.setDockMode(settings.dockEnabled).catch(() => {});
-    api.setIslandGeometry(expandedRef.current ? "expanded" : "compact", settings.edge).catch(() => {});
-  }, [settings.dockEnabled, settings.edge, windowRole]);
+    api.setDockMode(settings.dockEnabled, undefined, settings.unifiedBar).catch(() => {});
+    const geomMode = unifiedMode
+      ? expandedRef.current
+        ? "unified-expanded"
+        : "unified-compact"
+      : expandedRef.current
+        ? "expanded"
+        : "compact";
+    api.setIslandGeometry(geomMode, settings.edge).catch(() => {});
+  }, [settings.dockEnabled, settings.unifiedBar, settings.edge, unifiedMode, windowRole]);
 
   // Sync auto-hide fullscreen preference to Rust
   useEffect(() => {
@@ -351,11 +364,12 @@ export function App() {
     setIsCollapsing(false);
     if (!expandedRef.current) {
       if (isTauriEnv()) {
-        api.setIslandGeometry("expanded", settings.edge).catch(() => {});
+        const mode = unifiedMode ? "unified-expanded" : "expanded";
+        api.setIslandGeometry(mode, settings.edge).catch(() => {});
       }
       setExpanded(true);
     }
-  }, [settings.edge]);
+  }, [settings.edge, unifiedMode]);
 
   const collapseIslandSmoothly = useCallback(
     (force = false) => {
@@ -369,11 +383,12 @@ export function App() {
         setExpanded(false);
         setIsCollapsing(false);
         if (isTauriEnv()) {
-          api.setIslandGeometry("compact", settings.edge).catch(() => {});
+          const mode = unifiedMode ? "unified-compact" : "compact";
+          api.setIslandGeometry(mode, settings.edge).catch(() => {});
         }
       }, 210);
     },
-    [settings.edge]
+    [settings.edge, unifiedMode]
   );
 
   const scheduleCollapseOnLeave = useCallback(() => {
@@ -647,6 +662,7 @@ export function App() {
         .catch(() => {});
     };
     const refreshLive = () => {
+      if (fullscreenBusy && settings.autoHideFullscreen && !expanded) return;
       api
         .getIslandLive()
         .then((l) => {
@@ -658,13 +674,34 @@ export function App() {
     refresh();
     refreshLive();
     const t1 = window.setInterval(refresh, currentProfileMeta.telemetryMs);
-    const t2 = window.setInterval(refreshLive, mediaTabOpen ? 1000 : 2200);
+    const t2 = window.setInterval(refreshLive, mediaTabOpen ? 1000 : 2000);
     return () => {
       cancelled = true;
       window.clearInterval(t1);
       window.clearInterval(t2);
     };
-  }, [currentProfileMeta.telemetryMs, lowPowerActive, expanded, activeTab, windowRole, settings.autoPurgeRam, applyLive, pushToast]);
+  }, [currentProfileMeta.telemetryMs, lowPowerActive, fullscreenBusy, settings.autoHideFullscreen, expanded, activeTab, windowRole, settings.autoPurgeRam, applyLive, pushToast]);
+
+  // Running Windows 11 apps polling when Unified Bottom Capsule is active
+  useEffect(() => {
+    if (!isTauriEnv() || windowRole !== "main" || !unifiedMode) return;
+    let cancelled = false;
+    const poll = () => {
+      if (fullscreenBusy && settings.autoHideFullscreen && !expanded) return;
+      api
+        .listDockWindows()
+        .then((list) => {
+          if (!cancelled) setDockWindows(list);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = window.setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [windowRole, unifiedMode, fullscreenBusy, settings.autoHideFullscreen, expanded]);
 
   // System volume when the media tab opens
   useEffect(() => {
@@ -1050,7 +1087,7 @@ export function App() {
     .join(" ");
 
   const CollapseChevron =
-    settings.edge === "bottom"
+    unifiedMode || settings.edge === "bottom"
       ? ChevronDown
       : settings.edge === "left"
         ? ChevronLeft
@@ -1058,99 +1095,13 @@ export function App() {
           ? ChevronRight
           : ChevronUp;
 
-  return (
-    <div
-      className={`island-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
-      onMouseEnter={expandIslandSmoothly}
-      onMouseLeave={scheduleCollapseOnLeave}
-      onPointerDown={() => {
-        pointerDownRef.current = true;
-        if (collapseTimerRef.current) {
-          window.clearTimeout(collapseTimerRef.current);
-          collapseTimerRef.current = null;
-        }
-      }}
-    >
-      <div
-        className={pillClass}
-        onClick={() => {
-          if (!expanded) expandIslandSmoothly();
-        }}
-      >
-        {!expanded ? (
-          <>
-            <div className="island-compact-left">
-              {media.has_session ? (
-                <div className="compact-logo-wrap">
-                  {thumb ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
-                  <AppLogoBadge brand={media.app_brand} size={16} />
-                </div>
-              ) : (
-                <span className="brand-orb" />
-              )}
-              {vertical && !media.has_session && (
-                <div className="vertical-clock">
-                  <span>{hourStr}</span>
-                  <span>{minStr}</span>
-                </div>
-              )}
-              {vertical && media.has_session && (
-                <div className={`eq-bars ${media.is_playing ? "playing" : "paused"}`}>
-                  <span className="eq-bar" />
-                  <span className="eq-bar" />
-                  <span className="eq-bar" />
-                </div>
-              )}
-              {toast ? (
-                <span className="island-compact-title compact-toast">{toast}</span>
-              ) : timerRemaining !== null ? (
-                <span className="island-compact-title mono">
-                  ⏱ {Math.floor(timerRemaining / 60)}:{pad2(timerRemaining % 60)}
-                </span>
-              ) : media.has_session ? (
-                <>
-                  <div className={`eq-bars ${media.is_playing ? "playing" : "paused"}`}>
-                    <span className="eq-bar" />
-                    <span className="eq-bar" />
-                    <span className="eq-bar" />
-                    <span className="eq-bar" />
-                  </div>
-                  <span className="island-compact-title">{media.title}</span>
-                </>
-              ) : (
-                <span className="island-compact-title">
-                  {timeFormatted} · {currentProfileMeta.label}
-                </span>
-              )}
-            </div>
+  const shortDate = new Intl.DateTimeFormat("es-ES", {
+    day: "2-digit",
+    month: "2-digit",
+  }).format(now);
 
-            <div className="island-compact-right">
-              {lowPowerActive && <Zap size={12} />}
-              <span className="muted mono compact-cpu" style={{ fontSize: 11 }}>
-                {snapshot.cpu_percent.toFixed(0)}%
-              </span>
-              <div className="ring-wrap" title={`${liveState.power.battery_percent}%`}>
-                <svg width="20" height="20" viewBox="0 0 20 20">
-                  <circle className="ring-track" cx="10" cy="10" r={ringR} fill="none" strokeWidth="2.2" />
-                  <circle
-                    className={`ring-value ${liveState.power.is_charging ? "charging" : ""}`}
-                    cx="10"
-                    cy="10"
-                    r={ringR}
-                    fill="none"
-                    strokeWidth="2.2"
-                    strokeLinecap="round"
-                    strokeDasharray={ringCirc}
-                    strokeDashoffset={ringOffset}
-                  />
-                </svg>
-              </div>
-              {!vertical && (settings.edge === "bottom" ? <ChevronUp size={13} /> : <ChevronDown size={13} />)}
-              {vertical && (settings.edge === "left" ? <ChevronRight size={13} /> : <ChevronLeft size={13} />)}
-            </div>
-          </>
-        ) : (
-          <>
+  const expandedIslandContent = (
+    <>
             <div className="island-nav">
               <div className="island-tabs">
                 {visibleTabs.map((t) => (
@@ -1597,7 +1548,292 @@ export function App() {
             </div>
 
             {toast && <div className="island-toast">{toast}</div>}
+    </>
+  );
+
+  if (unifiedMode) {
+    return (
+      <div
+        className={`unified-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
+        onMouseLeave={scheduleCollapseOnLeave}
+        onPointerDown={() => {
+          pointerDownRef.current = true;
+          if (collapseTimerRef.current) {
+            window.clearTimeout(collapseTimerRef.current);
+            collapseTimerRef.current = null;
+          }
+        }}
+      >
+        {expanded && (
+          <div
+            className={`island-pill is-expanded edge-bottom unified-drawer ${isCollapsing ? "is-collapsing" : ""}`}
+            onMouseEnter={expandIslandSmoothly}
+          >
+            {expandedIslandContent}
+          </div>
+        )}
+
+        <div className="unified-bar-capsule">
+          {/* Left: Start, Quick Launch & Running Windows */}
+          <div className="unified-bar-left">
+            <button
+              className="dock-btn dock-btn-start"
+              onClick={() => openModuleInCenter("launcher")}
+              title="Inicio y Buscador (Alt + Espacio)"
+            >
+              <Command size={16} />
+            </button>
+            <button
+              className="dock-btn"
+              onClick={() => api.launchAppTarget("explorer").catch(() => {})}
+              title="Explorador de Windows"
+            >
+              <Folder size={16} />
+            </button>
+            <button
+              className="dock-btn"
+              onClick={() => api.launchAppTarget("terminal").catch(() => {})}
+              title="Windows Terminal"
+            >
+              <Terminal size={16} />
+            </button>
+            <button
+              className="dock-btn"
+              onClick={() => api.launchAppTarget("browser").catch(() => {})}
+              title="Navegador web"
+            >
+              <Globe size={16} />
+            </button>
+            <span className="dock-sep" />
+            <div className="dock-apps">
+              {dockWindows.length > 0 ? (
+                dockWindows.map((w) => {
+                  const shortName = w.process_name.replace(/\.exe$/i, "") || w.title.slice(0, 2);
+                  return (
+                    <button
+                      key={w.hwnd}
+                      className={`dock-btn ${w.is_foreground ? "is-fg" : ""} ${w.is_minimized ? "is-min" : ""}`}
+                      onClick={() => api.focusDockWindow(w.hwnd).catch(() => {})}
+                      title={`${w.title}${shortName ? ` · ${shortName}` : ""}`}
+                    >
+                      {w.icon_data_url ? (
+                        <img className="dock-exe-icon" src={w.icon_data_url} alt="" />
+                      ) : (
+                        <span style={{ fontSize: 11, fontWeight: 700 }}>
+                          {shortName.slice(0, 2).toUpperCase()}
+                        </span>
+                      )}
+                      <span className="dock-active-dot" />
+                    </button>
+                  );
+                })
+              ) : (
+                <span className="dock-empty-hint">Escritorio limpio</span>
+              )}
+            </div>
+          </div>
+
+          {/* Center: Dynamic Island Pill integrated into the capsule */}
+          <button
+            type="button"
+            className={`unified-island-center ${expanded ? "is-open" : ""}`}
+            onMouseEnter={expandIslandSmoothly}
+            onClick={() => {
+              if (expanded) {
+                setPinnedOpen(false);
+                collapseIslandSmoothly(true);
+              } else {
+                expandIslandSmoothly();
+              }
+            }}
+            title="Isla Dinámica (clic o pasar cursor para expandir)"
+          >
+            <div className="island-compact-left">
+              {media.has_session ? (
+                <div className="compact-logo-wrap">
+                  {thumb ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
+                  <AppLogoBadge brand={media.app_brand} size={16} />
+                </div>
+              ) : (
+                <span className="brand-orb" />
+              )}
+              {toast ? (
+                <span className="island-compact-title compact-toast">{toast}</span>
+              ) : timerRemaining !== null ? (
+                <span className="island-compact-title mono">
+                  ⏱ {Math.floor(timerRemaining / 60)}:{pad2(timerRemaining % 60)}
+                </span>
+              ) : media.has_session ? (
+                <>
+                  <div className={`eq-bars ${media.is_playing ? "playing" : "paused"}`}>
+                    <span className="eq-bar" />
+                    <span className="eq-bar" />
+                    <span className="eq-bar" />
+                    <span className="eq-bar" />
+                  </div>
+                  <span className="island-compact-title">{media.title}</span>
+                </>
+              ) : (
+                <span className="island-compact-title">
+                  {currentProfileMeta.label} · Isla
+                </span>
+              )}
+            </div>
+
+            <div className="island-compact-right">
+              {lowPowerActive && <Zap size={12} />}
+              <span className="muted mono compact-cpu" style={{ fontSize: 11 }}>
+                {snapshot.cpu_percent.toFixed(0)}%
+              </span>
+              <div className="ring-wrap" title={`${liveState.power.battery_percent}%`}>
+                <svg width="20" height="20" viewBox="0 0 20 20">
+                  <circle className="ring-track" cx="10" cy="10" r={ringR} fill="none" strokeWidth="2.2" />
+                  <circle
+                    className={`ring-value ${liveState.power.is_charging ? "charging" : ""}`}
+                    cx="10"
+                    cy="10"
+                    r={ringR}
+                    fill="none"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeDasharray={ringCirc}
+                    strokeDashoffset={ringOffset}
+                  />
+                </svg>
+              </div>
+              {expanded ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+            </div>
+          </button>
+
+          {/* Right: System Tray (Battery, Mute, Clock/Date, Settings) */}
+          <div className="unified-bar-right">
+            <span className="dock-sep" />
+            {liveState.power.has_battery && (
+              <span
+                className="dock-tray-pill mono"
+                title={`${liveState.power.device_label} · ${liveState.power.battery_percent}%${liveState.power.is_charging ? " (Cargando)" : ""}`}
+              >
+                {liveState.power.is_charging ? <BatteryCharging size={13} /> : <Battery size={13} />}
+                <span>{liveState.power.battery_percent}%</span>
+              </span>
+            )}
+            <button
+              className="dock-btn"
+              onClick={handleToggleMute}
+              title={isMuted ? "Activar sonido" : "Silenciar"}
+            >
+              {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+            </button>
+            <div className="dock-clock-group" title="Hora y fecha del sistema">
+              <span className="dock-clock mono">{timeFormatted}</span>
+              <span className="dock-date mono">{shortDate}</span>
+            </div>
+            <button
+              className="dock-btn"
+              onClick={() => openModuleInCenter("settings")}
+              title="Configuración de AetherShell"
+            >
+              <Settings size={15} />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`island-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
+      onMouseEnter={expandIslandSmoothly}
+      onMouseLeave={scheduleCollapseOnLeave}
+      onPointerDown={() => {
+        pointerDownRef.current = true;
+        if (collapseTimerRef.current) {
+          window.clearTimeout(collapseTimerRef.current);
+          collapseTimerRef.current = null;
+        }
+      }}
+    >
+      <div
+        className={pillClass}
+        onClick={() => {
+          if (!expanded) expandIslandSmoothly();
+        }}
+      >
+        {!expanded ? (
+          <>
+            <div className="island-compact-left">
+              {media.has_session ? (
+                <div className="compact-logo-wrap">
+                  {thumb ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
+                  <AppLogoBadge brand={media.app_brand} size={16} />
+                </div>
+              ) : (
+                <span className="brand-orb" />
+              )}
+              {vertical && !media.has_session && (
+                <div className="vertical-clock">
+                  <span>{hourStr}</span>
+                  <span>{minStr}</span>
+                </div>
+              )}
+              {vertical && media.has_session && (
+                <div className={`eq-bars ${media.is_playing ? "playing" : "paused"}`}>
+                  <span className="eq-bar" />
+                  <span className="eq-bar" />
+                  <span className="eq-bar" />
+                </div>
+              )}
+              {toast ? (
+                <span className="island-compact-title compact-toast">{toast}</span>
+              ) : timerRemaining !== null ? (
+                <span className="island-compact-title mono">
+                  ⏱ {Math.floor(timerRemaining / 60)}:{pad2(timerRemaining % 60)}
+                </span>
+              ) : media.has_session ? (
+                <>
+                  <div className={`eq-bars ${media.is_playing ? "playing" : "paused"}`}>
+                    <span className="eq-bar" />
+                    <span className="eq-bar" />
+                    <span className="eq-bar" />
+                    <span className="eq-bar" />
+                  </div>
+                  <span className="island-compact-title">{media.title}</span>
+                </>
+              ) : (
+                <span className="island-compact-title">
+                  {timeFormatted} · {currentProfileMeta.label}
+                </span>
+              )}
+            </div>
+
+            <div className="island-compact-right">
+              {lowPowerActive && <Zap size={12} />}
+              <span className="muted mono compact-cpu" style={{ fontSize: 11 }}>
+                {snapshot.cpu_percent.toFixed(0)}%
+              </span>
+              <div className="ring-wrap" title={`${liveState.power.battery_percent}%`}>
+                <svg width="20" height="20" viewBox="0 0 20 20">
+                  <circle className="ring-track" cx="10" cy="10" r={ringR} fill="none" strokeWidth="2.2" />
+                  <circle
+                    className={`ring-value ${liveState.power.is_charging ? "charging" : ""}`}
+                    cx="10"
+                    cy="10"
+                    r={ringR}
+                    fill="none"
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeDasharray={ringCirc}
+                    strokeDashoffset={ringOffset}
+                  />
+                </svg>
+              </div>
+              {!vertical && (settings.edge === "bottom" ? <ChevronUp size={13} /> : <ChevronDown size={13} />)}
+              {vertical && (settings.edge === "left" ? <ChevronRight size={13} /> : <ChevronLeft size={13} />)}
+            </div>
           </>
+        ) : (
+          expandedIslandContent
         )}
       </div>
     </div>

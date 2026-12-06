@@ -67,6 +67,7 @@ impl Default for SpotlightOpenPayload {
 static ISLAND_EDGE: AtomicU8 = AtomicU8::new(0); // 0 top, 1 bottom, 2 left, 3 right
 static FS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
+static UNIFIED_BAR_ACTIVE: AtomicBool = AtomicBool::new(true);
 
 fn position_dock_window(window: &WebviewWindow, logical_w: f64) -> Result<(), String> {
     let logical_h = 62.0_f64;
@@ -91,10 +92,11 @@ fn position_dock_window(window: &WebviewWindow, logical_w: f64) -> Result<(), St
                 work.size.height as i32,
             )
         };
-        let w_clamped = logical_w.clamp(380.0, (area_w as f64 / scale) - 40.0);
+        let max_logical_w = ((area_w as f64 / scale) * 0.88).max(460.0);
+        let w_clamped = logical_w.clamp(380.0, max_logical_w);
         let phys_w = (w_clamped * scale).round() as i32;
         let phys_h = (logical_h * scale).round() as i32;
-        let margin = (12.0 * scale).round() as i32;
+        let margin = (10.0 * scale).round() as i32;
         let x = area_x + (area_w - phys_w) / 2;
         let y = area_y + area_h - phys_h - margin;
         #[cfg(windows)]
@@ -110,20 +112,43 @@ fn position_dock_window(window: &WebviewWindow, logical_w: f64) -> Result<(), St
 }
 
 #[tauri::command]
-fn set_dock_mode(enabled: bool, width: Option<f64>, app: AppHandle) -> Result<(), String> {
-    let was_enabled = DOCK_VISIBLE.swap(enabled, Ordering::SeqCst);
+fn set_dock_mode(
+    enabled: bool,
+    width: Option<f64>,
+    unified: Option<bool>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let is_unified = unified.unwrap_or_else(|| UNIFIED_BAR_ACTIVE.load(Ordering::SeqCst));
+    UNIFIED_BAR_ACTIVE.store(is_unified, Ordering::SeqCst);
+    DOCK_VISIBLE.store(enabled, Ordering::SeqCst);
+
     if enabled {
-        if !was_enabled || width.is_none() {
-            hide_taskbar();
-        }
-        if let Some(dock) = app.get_webview_window("dock") {
-            let _ = position_dock_window(&dock, width.unwrap_or(680.0));
+        hide_taskbar();
+        if is_unified {
+            if let Some(dock) = app.get_webview_window("dock") {
+                let _ = dock.hide();
+            }
+        } else if let Some(dock) = app.get_webview_window("dock") {
+            let _ = position_dock_window(&dock, width.unwrap_or(720.0));
             let _ = dock.show();
         }
     } else {
         restore_taskbar();
         if let Some(dock) = app.get_webview_window("dock") {
             let _ = dock.hide();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resize_dock_window(width: f64, app: AppHandle) -> Result<(), String> {
+    if !DOCK_VISIBLE.load(Ordering::Relaxed) || UNIFIED_BAR_ACTIVE.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Some(dock) = app.get_webview_window("dock") {
+        if dock.is_visible().unwrap_or(false) {
+            let _ = position_dock_window(&dock, width);
         }
     }
     Ok(())
@@ -160,49 +185,75 @@ fn island_dims(mode: &str, edge: &str) -> (f64, f64) {
 }
 
 fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Result<(), String> {
+    let is_unified_mode = mode == "unified-compact" || mode == "unified-expanded";
     let edge_id = match edge {
         "bottom" => 1,
         "left" => 2,
         "right" => 3,
         _ => 0,
     };
-    ISLAND_EDGE.store(edge_id, Ordering::SeqCst);
-    let (logical_w, logical_h) = island_dims(mode, edge);
+    ISLAND_EDGE.store(if is_unified_mode { 1 } else { edge_id }, Ordering::SeqCst);
 
-    let monitor = window
-        .current_monitor()
-        .map_err(|e| e.to_string())?
-        .or_else(|| window.primary_monitor().ok().flatten());
+    let monitor = if is_unified_mode {
+        window
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| window.current_monitor().ok().flatten())
+    } else {
+        window
+            .current_monitor()
+            .map_err(|e| e.to_string())?
+            .or_else(|| window.primary_monitor().ok().flatten())
+    };
 
     if let Some(mon) = monitor {
         let scale = mon.scale_factor();
         let mon_pos = mon.position();
         let mon_size = mon.size();
         let work = mon.work_area();
+
+        let (logical_w, logical_h) = if is_unified_mode {
+            let max_bar_w = ((mon_size.width as f64 / scale) * 0.88).clamp(620.0, 1480.0);
+            if mode == "unified-expanded" {
+                (max_bar_w, 380.0)
+            } else {
+                (max_bar_w, 62.0)
+            }
+        } else {
+            island_dims(mode, edge)
+        };
+
         let phys_w = (logical_w * scale).round() as i32;
         let phys_h = (logical_h * scale).round() as i32;
         let mw = mon_size.width as i32;
         let cx = mon_pos.x + (mw - phys_w) / 2;
         let work_cx = work.position.x + (work.size.width as i32 - phys_w) / 2;
         let work_cy = work.position.y + (work.size.height as i32 - phys_h) / 2;
-        let (x, y) = match edge_id {
-            1 => {
-                let dock_active = DOCK_VISIBLE.load(Ordering::Relaxed);
-                let dock_reserve = if dock_active {
-                    (82.0 * scale).round() as i32
-                } else {
-                    0
-                };
-                let bottom_y = if dock_active || is_taskbar_hidden() {
-                    mon_pos.y + mon_size.height as i32
-                } else {
-                    work.position.y + work.size.height as i32
-                };
-                (work_cx, bottom_y - phys_h - dock_reserve)
+        let (x, y) = if is_unified_mode {
+            let margin = (10.0 * scale).round() as i32;
+            (cx, mon_pos.y + mon_size.height as i32 - phys_h - margin)
+        } else {
+            match edge_id {
+                1 => {
+                    let dock_active = DOCK_VISIBLE.load(Ordering::Relaxed)
+                        && !UNIFIED_BAR_ACTIVE.load(Ordering::Relaxed);
+                    let dock_reserve = if dock_active {
+                        (82.0 * scale).round() as i32
+                    } else {
+                        0
+                    };
+                    let bottom_y = if dock_active || is_taskbar_hidden() {
+                        mon_pos.y + mon_size.height as i32
+                    } else {
+                        work.position.y + work.size.height as i32
+                    };
+                    (work_cx, bottom_y - phys_h - dock_reserve)
+                }
+                2 => (work.position.x, work_cy),
+                3 => (work.position.x + work.size.width as i32 - phys_w, work_cy),
+                _ => (cx, mon_pos.y),
             }
-            2 => (work.position.x, work_cy),
-            3 => (work.position.x + work.size.width as i32 - phys_w, work_cy),
-            _ => (cx, mon_pos.y),
         };
 
         #[cfg(windows)]
@@ -219,6 +270,7 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
             .set_position(PhysicalPosition::new(x, y))
             .map_err(|e| e.to_string())?;
     } else {
+        let (logical_w, logical_h) = island_dims(mode, edge);
         window
             .set_size(Size::Logical(LogicalSize::new(logical_w, logical_h)))
             .map_err(|e| e.to_string())?;
@@ -728,14 +780,23 @@ pub fn run() {
         .manage(monitor_state)
         .manage(island_cache)
         .setup(move |app| {
+            if DOCK_VISIBLE.load(Ordering::SeqCst) {
+                hide_taskbar();
+            }
             if let Some(win) = app.get_webview_window("main") {
-                let _ = position_island_window(&win, "compact", "top");
+                let init_mode = if UNIFIED_BAR_ACTIVE.load(Ordering::SeqCst) {
+                    "unified-compact"
+                } else {
+                    "compact"
+                };
+                let _ = position_island_window(&win, init_mode, "top");
             }
             if let Some(dock) = app.get_webview_window("dock") {
-                if DOCK_VISIBLE.load(Ordering::SeqCst) {
-                    hide_taskbar();
+                if UNIFIED_BAR_ACTIVE.load(Ordering::SeqCst) {
+                    let _ = dock.hide();
+                } else {
+                    let _ = position_dock_window(&dock, 720.0);
                 }
-                let _ = position_dock_window(&dock, 680.0);
             }
 
             let _ = app.global_shortcut().register("Alt+Space");
@@ -840,6 +901,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             set_dock_mode,
+            resize_dock_window,
             list_dock_windows_cmd,
             focus_dock_window,
             seek_media_position,

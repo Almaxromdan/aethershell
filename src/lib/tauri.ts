@@ -67,8 +67,10 @@ export async function pickDirectory(): Promise<string | null> {
 }
 
 export const api = {
-  setDockMode: (enabled: boolean, width?: number) =>
-    safeInvoke<void>("set_dock_mode", { enabled, width }),
+  setDockMode: (enabled: boolean, width?: number, unified?: boolean) =>
+    safeInvoke<void>("set_dock_mode", { enabled, width, unified }),
+  resizeDockWindow: (width: number) =>
+    safeInvoke<void>("resize_dock_window", { width }),
   listDockWindows: () => safeInvoke<DockWindowItem[]>("list_dock_windows_cmd"),
   focusDockWindow: (hwnd: number) => safeInvoke<void>("focus_dock_window", { hwnd }),
   setIslandGeometry: (mode: IslandMode, edge: IslandEdge) =>

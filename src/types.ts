@@ -19,6 +19,7 @@ export interface AppSettings {
   autoHideFullscreen: boolean;
   syncTaskbarTheme: boolean;
   dockEnabled: boolean;
+  unifiedBar: boolean;
   tabOrder: IslandTab[];
   hiddenTabs: IslandTab[];
 }
@@ -170,7 +171,12 @@ export interface ProfileMeta {
   ergoActive: boolean;
 }
 
-export type IslandMode = "compact" | "expanded" | "drawer";
+export type IslandMode =
+  | "compact"
+  | "expanded"
+  | "drawer"
+  | "unified-compact"
+  | "unified-expanded";
 
 export type IslandTab = "media" | "dropzone" | "system" | "calendar" | "apps";
 
