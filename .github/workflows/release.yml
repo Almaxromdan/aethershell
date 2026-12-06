@@ -1,0 +1,54 @@
+name: Release AetherShell (.exe)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri NSIS installer (.exe) and publish Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'AetherShell v__VERSION__'
+          releaseBody: |
+            ## AetherShell v__VERSION__ (Windows 11 x64)
+            Instalador nativo `.exe` (NSIS) compilado para Windows 11.
+
+            ### Características principales
+            - Interfaz obsidian con vidrio difuminado y acentos cyan/teal
+            - Dock estilo macOS, barra superior con telemetría y botón seguro **Restaurar Win11**
+            - Ocultamiento reversible de `Shell_TrayWnd` y registro `--fast-boot`
+            - Lanzador inteligente (`Alt + Espacio`), portapapeles visual, monitor de sistema, convertidor offline, dropzone/organizador de Descargas, analizador de disco, ergonomía 20-20-20 y layouts de ventanas
+          releaseDraft: false
+          prerelease: false
+          args: --bundles nsis
