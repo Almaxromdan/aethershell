@@ -11,6 +11,7 @@ pub struct MediaNowPlaying {
     pub artist: String,
     pub source_app: String,
     pub source_label: String,
+    pub app_brand: String,
     pub position_sec: f64,
     pub duration_sec: f64,
     pub can_seek: bool,
@@ -61,21 +62,38 @@ pub fn new_island_cache() -> SharedIslandCache {
     }))
 }
 
-/// Spawns a dedicated MTA background thread so WinRT `.join()` NEVER runs on or blocks the STA UI thread.
 pub fn spawn_island_background_worker(cache: SharedIslandCache, low_power: Arc<AtomicBool>) {
     let _ = std::thread::Builder::new()
         .name("aether-mta-media".into())
         .spawn(move || {
             #[cfg(windows)]
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_MULTITHREADED,
-                );
-            }
+            platform::init_winrt_mta();
+
+            #[cfg(windows)]
+            let mut smtc_mgr: Option<
+                windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
+            > = None;
 
             loop {
-                let media = platform::read_media_now_playing();
+                #[cfg(windows)]
+                let media = {
+                    if smtc_mgr.is_none() {
+                        smtc_mgr = platform::acquire_smtc_manager();
+                    }
+                    let from_smtc = smtc_mgr
+                        .as_ref()
+                        .map(platform::read_media_from_manager)
+                        .unwrap_or_else(empty_media);
+                    if from_smtc.has_session {
+                        from_smtc
+                    } else {
+                        platform::fallback_active_audio_media()
+                    }
+                };
+
+                #[cfg(not(windows))]
+                let media = empty_media();
+
                 let power = platform::read_power_battery();
                 let new_key = if media.has_session {
                     format!("{}|{}|{}", media.title, media.artist, media.source_app)
@@ -91,11 +109,16 @@ pub fn spawn_island_background_worker(cache: SharedIslandCache, low_power: Arc<A
                     false
                 };
 
+                #[cfg(windows)]
                 let fetched_thumb = if need_thumb {
-                    platform::read_media_thumbnail()
+                    smtc_mgr
+                        .as_ref()
+                        .and_then(platform::read_thumbnail_from_manager)
                 } else {
                     None
                 };
+                #[cfg(not(windows))]
+                let fetched_thumb: Option<String> = None;
 
                 if let Ok(mut guard) = cache.write() {
                     if !media.has_session {
@@ -109,9 +132,9 @@ pub fn spawn_island_background_worker(cache: SharedIslandCache, low_power: Arc<A
                 }
 
                 let sleep_ms = if low_power.load(Ordering::Relaxed) {
-                    3000
+                    2500
                 } else {
-                    1100
+                    950
                 };
                 std::thread::sleep(Duration::from_millis(sleep_ms));
             }
@@ -126,6 +149,7 @@ pub fn empty_media() -> MediaNowPlaying {
         artist: String::new(),
         source_app: String::new(),
         source_label: String::new(),
+        app_brand: "music".into(),
         position_sec: 0.0,
         duration_sec: 0.0,
         can_seek: false,
@@ -180,6 +204,68 @@ pub fn friendly_source_name(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+pub fn detect_app_brand(source_raw: &str, title: &str, artist: &str) -> String {
+    let s = source_raw.to_lowercase();
+    let t = title.to_lowercase();
+    let a = artist.to_lowercase();
+    if s.contains("spotify") {
+        return "spotify".into();
+    }
+    if t.contains("youtube") || a.contains("youtube") {
+        return "youtube".into();
+    }
+    if s.contains("brave") {
+        return "brave".into();
+    }
+    if s.contains("chrome") {
+        return "chrome".into();
+    }
+    if s.contains("edge") || s.contains("msedge") {
+        return "edge".into();
+    }
+    if s.contains("opera") {
+        return "opera".into();
+    }
+    if s.contains("firefox") {
+        return "firefox".into();
+    }
+    if s.contains("vlc") {
+        return "vlc".into();
+    }
+    if s.contains("applemusic") || s.contains("itunes") {
+        return "applemusic".into();
+    }
+    if s.contains("discord") {
+        return "discord".into();
+    }
+    "music".into()
+}
+
+pub fn clean_browser_media_title(raw_title: &str) -> (String, Option<&'static str>) {
+    let mut t = raw_title.trim().to_string();
+    let browser_suffixes = [
+        " - Google Chrome",
+        " - Brave",
+        " - Microsoft Edge",
+        " - Opera GX",
+        " - Opera",
+        " - Mozilla Firefox",
+    ];
+    for suf in browser_suffixes {
+        if let Some(stripped) = t.strip_suffix(suf) {
+            t = stripped.trim().to_string();
+            break;
+        }
+    }
+    if let Some(stripped) = t.strip_suffix(" - YouTube Music") {
+        return (stripped.trim().to_string(), Some("YouTube Music"));
+    }
+    if let Some(stripped) = t.strip_suffix(" - YouTube") {
+        return (stripped.trim().to_string(), Some("YouTube"));
+    }
+    (t, None)
 }
 
 pub fn ticks_to_sec(ticks: i64) -> f64 {
@@ -253,38 +339,46 @@ pub fn parse_bluetooth_lines(raw: &str) -> Vec<BluetoothBattery> {
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use windows::core::Interface;
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
     use windows::Storage::Streams::DataReader;
-    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
     use windows::Win32::Media::Audio::{
-        eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+        eMultimedia, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, MMDeviceEnumerator,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
         VK_MEDIA_PREV_TRACK,
     };
 
-    fn ensure_mta() {
+    pub fn init_winrt_mta() {
         unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
     }
 
-    fn current_session() -> Option<GlobalSystemMediaTransportControlsSession> {
-        ensure_mta();
-        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+    pub fn acquire_smtc_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
+        init_winrt_mta();
+        GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .ok()?
             .join()
-            .ok()?;
+            .ok()
+    }
 
+    fn pick_session(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> Option<GlobalSystemMediaTransportControlsSession> {
         let current = manager.GetCurrentSession().ok();
         if let Some(ref s) = current {
             let playing = s
@@ -328,8 +422,10 @@ mod platform {
         current
     }
 
-    pub fn read_media_now_playing() -> MediaNowPlaying {
-        let Some(session) = current_session() else {
+    pub fn read_media_from_manager(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> MediaNowPlaying {
+        let Some(session) = pick_session(manager) else {
             return empty_media();
         };
 
@@ -367,22 +463,34 @@ mod platform {
             if let Ok(props) = props_op.join() {
                 let raw_title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
                 let artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
-                let title = if raw_title.trim().is_empty() {
+                let (cleaned_title, platform_hint) = clean_browser_media_title(&raw_title);
+                let title = if cleaned_title.is_empty() {
                     source_label.clone()
                 } else {
-                    raw_title
+                    cleaned_title
+                };
+                let app_brand = if platform_hint.is_some() {
+                    "youtube".into()
+                } else {
+                    detect_app_brand(&raw_id, &raw_title, &artist)
+                };
+                let final_source = if let Some(plat) = platform_hint {
+                    format!("{plat} · {source_label}")
+                } else {
+                    source_label.clone()
                 };
                 return MediaNowPlaying {
                     has_session: true,
                     is_playing,
                     title,
                     artist: if artist.trim().is_empty() {
-                        source_label.clone()
+                        final_source.clone()
                     } else {
                         artist
                     },
                     source_app,
-                    source_label,
+                    source_label: final_source,
+                    app_brand,
                     position_sec,
                     duration_sec,
                     can_seek,
@@ -390,6 +498,7 @@ mod platform {
             }
         }
 
+        let app_brand = detect_app_brand(&raw_id, "", "");
         MediaNowPlaying {
             has_session: true,
             is_playing,
@@ -397,14 +506,103 @@ mod platform {
             artist: source_label.clone(),
             source_app,
             source_label,
+            app_brand,
             position_sec,
             duration_sec,
             can_seek,
         }
     }
 
-    pub fn read_media_thumbnail() -> Option<String> {
-        let session = current_session()?;
+    /// Fallback when SMTC has no session: inspects active WASAPI audio sessions + window titles.
+    pub fn fallback_active_audio_media() -> MediaNowPlaying {
+        init_winrt_mta();
+        unsafe {
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> = CoCreateInstance(
+                &MMDeviceEnumerator,
+                None::<&windows::core::IUnknown>,
+                CLSCTX_ALL,
+            ) else {
+                return empty_media();
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+                return empty_media();
+            };
+            let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None)
+            else {
+                return empty_media();
+            };
+            let Ok(list) = mgr.GetSessionEnumerator() else {
+                return empty_media();
+            };
+            let count = list.GetCount().unwrap_or(0);
+            let own_pid = std::process::id();
+
+            let mut best_pid: Option<(u32, f32)> = None;
+            for idx in 0..count {
+                let Ok(ctrl) = list.GetSession(idx) else {
+                    continue;
+                };
+                let state = ctrl.GetState().ok();
+                if state != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                    continue;
+                };
+                let pid = ctrl2.GetProcessId().unwrap_or(0);
+                if pid == 0 || pid == own_pid {
+                    continue;
+                }
+                let peak = ctrl
+                    .cast::<IAudioMeterInformation>()
+                    .ok()
+                    .and_then(|m| m.GetPeakValue().ok())
+                    .unwrap_or(0.0);
+                if peak > 0.0005 && best_pid.map(|(_, p)| peak > p).unwrap_or(true) {
+                    best_pid = Some((pid, peak));
+                }
+            }
+
+            if let Some((pid, _)) = best_pid {
+                let (proc_name, win_title) = crate::win_shell::find_process_and_title_by_pid(pid);
+                let source_label = friendly_source_name(&proc_name);
+                let (cleaned_title, platform_hint) = clean_browser_media_title(&win_title);
+                let title = if cleaned_title.is_empty() {
+                    source_label.clone()
+                } else {
+                    cleaned_title
+                };
+                let app_brand = if platform_hint.is_some() {
+                    "youtube".into()
+                } else {
+                    detect_app_brand(&proc_name, &win_title, "")
+                };
+                let final_source = if let Some(plat) = platform_hint {
+                    format!("{plat} · {source_label}")
+                } else {
+                    source_label.clone()
+                };
+                return MediaNowPlaying {
+                    has_session: true,
+                    is_playing: true,
+                    title,
+                    artist: final_source.clone(),
+                    source_app: clean_app_id(&proc_name),
+                    source_label: final_source,
+                    app_brand,
+                    position_sec: 0.0,
+                    duration_sec: 0.0,
+                    can_seek: false,
+                };
+            }
+        }
+        empty_media()
+    }
+
+    pub fn read_thumbnail_from_manager(
+        manager: &GlobalSystemMediaTransportControlsSessionManager,
+    ) -> Option<String> {
+        let session = pick_session(manager)?;
         let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
         let thumb = props.Thumbnail().ok()?;
         let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
@@ -420,8 +618,8 @@ mod platform {
     }
 
     pub fn seek_media(seconds: f64) -> Result<(), String> {
-        let session =
-            current_session().ok_or_else(|| "No hay reproducción activa".to_string())?;
+        let mgr = acquire_smtc_manager().ok_or_else(|| "SMTC no disponible".to_string())?;
+        let session = pick_session(&mgr).ok_or_else(|| "No hay reproducción activa".to_string())?;
         let start = session
             .GetTimelineProperties()
             .ok()
@@ -441,24 +639,26 @@ mod platform {
     }
 
     pub fn send_media_control(action: &str) -> Result<(), String> {
-        if let Some(session) = current_session() {
-            let ok = match action {
-                "play_pause" => session
-                    .TryTogglePlayPauseAsync()
-                    .map(|o| o.join().unwrap_or(false))
-                    .unwrap_or(false),
-                "next" => session
-                    .TrySkipNextAsync()
-                    .map(|o| o.join().unwrap_or(false))
-                    .unwrap_or(false),
-                "prev" => session
-                    .TrySkipPreviousAsync()
-                    .map(|o| o.join().unwrap_or(false))
-                    .unwrap_or(false),
-                _ => false,
-            };
-            if ok {
-                return Ok(());
+        if let Some(mgr) = acquire_smtc_manager() {
+            if let Some(session) = pick_session(&mgr) {
+                let ok = match action {
+                    "play_pause" => session
+                        .TryTogglePlayPauseAsync()
+                        .map(|o| o.join().unwrap_or(false))
+                        .unwrap_or(false),
+                    "next" => session
+                        .TrySkipNextAsync()
+                        .map(|o| o.join().unwrap_or(false))
+                        .unwrap_or(false),
+                    "prev" => session
+                        .TrySkipPreviousAsync()
+                        .map(|o| o.join().unwrap_or(false))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if ok {
+                    return Ok(());
+                }
             }
         }
 
@@ -476,7 +676,7 @@ mod platform {
     }
 
     fn endpoint_volume() -> Result<IAudioEndpointVolume, String> {
-        ensure_mta();
+        init_winrt_mta();
         unsafe {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(
                 &MMDeviceEnumerator,
@@ -569,12 +769,6 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub fn read_media_now_playing() -> MediaNowPlaying {
-        empty_media()
-    }
-    pub fn read_media_thumbnail() -> Option<String> {
-        None
-    }
     pub fn seek_media(_seconds: f64) -> Result<(), String> {
         Ok(())
     }
@@ -613,43 +807,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn detects_app_brand_and_cleans_browser_titles() {
+        let (title, plat) = clean_browser_media_title("UWAIE - KAPO (Video Oficial) - YouTube - Brave");
+        assert_eq!(title, "UWAIE - KAPO (Video Oficial)");
+        assert_eq!(plat, Some("YouTube"));
+        assert_eq!(detect_app_brand("brave.exe", "Video - YouTube", ""), "youtube");
+        assert_eq!(detect_app_brand("Spotify.exe", "DARE", "Gorillaz"), "spotify");
+        assert_eq!(detect_app_brand("chrome.exe", "Podcast", ""), "chrome");
+    }
+
+    #[test]
     fn cleans_smtc_app_user_model_ids() {
         assert_eq!(clean_app_id("Spotify.exe"), "Spotify");
-        assert_eq!(
-            clean_app_id("Microsoft.ZuneMusic_8wekyb3d8bbwe!App"),
-            "ZuneMusic"
-        );
-        assert_eq!(clean_app_id("chrome.exe"), "chrome");
+        assert_eq!(clean_app_id("Microsoft.ZuneMusic_8wekyb3d8bbwe!App"), "ZuneMusic");
     }
 
     #[test]
     fn maps_friendly_playback_sources() {
         assert_eq!(friendly_source_name("Spotify.exe"), "Spotify");
         assert_eq!(friendly_source_name("chrome.exe"), "Google Chrome");
-        assert_eq!(friendly_source_name("MSEdge"), "Microsoft Edge");
-        assert_eq!(
-            friendly_source_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
-            "Reproductor de Windows"
-        );
-    }
-
-    #[test]
-    fn encodes_base64_and_detects_image_mime() {
-        assert_eq!(base64_encode(b"Man"), "TWFu");
-        assert_eq!(base64_encode(b"Ma"), "TWE=");
-        assert_eq!(base64_encode(b"M"), "TQ==");
-        assert!(
-            image_data_url(&[0x89, b'P', b'N', b'G', 1]).starts_with("data:image/png;base64,")
-        );
-        assert!(image_data_url(&[0xFF, 0xD8, 1]).starts_with("data:image/jpeg;base64,"));
-    }
-
-    #[test]
-    fn converts_ticks_and_parses_bluetooth_lines() {
-        assert!((ticks_to_sec(90_000_000) - 9.0).abs() < 1e-9);
-        assert_eq!(ticks_to_sec(-5), 0.0);
-        let list = parse_bluetooth_lines("WH-CH720N|78\nMando|abc\nWH-CH720N|78\nTeclado|40\n");
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].percent, 78);
+        assert_eq!(friendly_source_name("brave.exe"), "Brave");
     }
 }

@@ -41,6 +41,8 @@ import {
   Zap,
 } from "lucide-react";
 import { api, getWindowRole, isTauriEnv, pickFiles, safeListen } from "./lib/tauri";
+import { AppLogoBadge } from "./components/AppLogoBadge";
+import { FloatingDock } from "./components/FloatingDock";
 import type {
   AppSettings,
   BluetoothBattery,
@@ -74,6 +76,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoPurgeRam: false,
   autoHideFullscreen: true,
   syncTaskbarTheme: true,
+  dockEnabled: true,
   tabOrder: ["media", "dropzone", "system", "calendar", "apps"],
   hiddenTabs: [],
 };
@@ -161,6 +164,7 @@ const INITIAL_LIVE: IslandLiveState = {
     artist: "",
     source_app: "",
     source_label: "",
+    app_brand: "music",
     position_sec: 0,
     duration_sec: 0,
     can_seek: false,
@@ -271,6 +275,13 @@ export function App() {
     if (!isTauriEnv() || windowRole !== "main" || !settings.syncTaskbarTheme) return;
     api.syncWindowsTaskbarTheme(settings.theme === "light").catch(() => {});
   }, [settings.theme, settings.syncTaskbarTheme, windowRole]);
+
+  // Sync Floating Bubble Dock visibility
+  useEffect(() => {
+    if (!isTauriEnv() || windowRole !== "main") return;
+    api.setDockMode(settings.dockEnabled).catch(() => {});
+    api.setIslandGeometry(expandedRef.current ? "expanded" : "compact", settings.edge).catch(() => {});
+  }, [settings.dockEnabled, settings.edge, windowRole]);
 
   // Sync auto-hide fullscreen preference to Rust
   useEffect(() => {
@@ -871,6 +882,20 @@ export function App() {
     apps: { label: "Módulos", icon: <Grid size={12} /> },
   };
 
+  /* ===================== FLOATING BUBBLE DOCK ===================== */
+  if (windowRole === "dock") {
+    return (
+      <FloatingDock
+        timeFormatted={timeFormatted}
+        isMuted={isMuted}
+        onToggleMute={handleToggleMute}
+        onOpenModule={(mod) => {
+          if (isTauriEnv()) api.openSpotlightModule(mod, []).catch(() => {});
+        }}
+      />
+    );
+  }
+
   /* ===================== CENTERED SPOTLIGHT / DRAWERS ===================== */
   if (windowRole === "spotlight") {
     const closeCenter = () => {
@@ -1055,7 +1080,14 @@ export function App() {
         {!expanded ? (
           <>
             <div className="island-compact-left">
-              {thumb && media.has_session ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
+              {media.has_session ? (
+                <div className="compact-logo-wrap">
+                  {thumb ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
+                  <AppLogoBadge brand={media.app_brand} size={16} />
+                </div>
+              ) : (
+                <span className="brand-orb" />
+              )}
               {vertical && !media.has_session && (
                 <div className="vertical-clock">
                   <span>{hourStr}</span>
@@ -1170,8 +1202,11 @@ export function App() {
               {activeTab === "media" && (
                 <>
                   <div className="island-media-row">
-                    <div className="island-art">
-                      {thumb && media.has_session ? <img src={thumb} alt="" /> : <Music size={26} />}
+                    <div className="island-art-wrap">
+                      <div className="island-art">
+                        {thumb && media.has_session ? <img src={thumb} alt="" /> : <Music size={26} />}
+                      </div>
+                      {media.has_session && <AppLogoBadge brand={media.app_brand} size={26} />}
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div

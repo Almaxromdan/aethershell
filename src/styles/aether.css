@@ -1088,3 +1088,134 @@ pre {
   background: var(--meter-track);
   border-radius: 999px;
 }
+
+/* App logo badge next to media cover */
+.island-art-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.app-brand-badge {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid rgba(0, 0, 0, 0.72);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+[data-theme="light"] .app-brand-badge {
+  border-color: rgba(255, 255, 255, 0.9);
+}
+
+.compact-logo-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.compact-logo-wrap .app-brand-badge {
+  position: static;
+  margin-left: -6px;
+  border-width: 1.5px;
+}
+
+/* =========================================================
+   Floating Bubble Dock Taskbar (v0.7.0)
+   ========================================================= */
+.dock-viewport {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 6px;
+  background: transparent;
+}
+.bubble-dock {
+  width: 100%;
+  height: 52px;
+  padding: 0 12px;
+  border-radius: 22px;
+  background: var(--bg-glass);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.dock-apps {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+}
+.dock-sep {
+  width: 1px;
+  height: 24px;
+  background: var(--border-subtle);
+  margin: 0 4px;
+  flex-shrink: 0;
+}
+.dock-btn {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  will-change: transform;
+  transition: transform 0.18s var(--ease-spring), border-color 0.16s ease, opacity 0.16s ease;
+}
+.dock-btn:hover {
+  transform: translateY(-3px) scale(1.08);
+  border-color: var(--border-active);
+}
+.dock-btn.is-fg {
+  background: var(--active-bg);
+  border-color: var(--active-border);
+  color: var(--active-fg);
+}
+.dock-btn.is-min {
+  opacity: 0.62;
+}
+.dock-exe-icon {
+  width: 22px;
+  height: 22px;
+  object-fit: contain;
+  border-radius: 5px;
+}
+.dock-active-dot {
+  position: absolute;
+  bottom: 2px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translateX(-50%);
+}
+.dock-btn.is-fg .dock-active-dot {
+  width: 10px;
+  background: var(--active-fg);
+}
+.dock-clock {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text-primary);
+  padding: 0 6px;
+  font-variant-numeric: tabular-nums;
+}
+.dock-btn-restore {
+  color: var(--ios-red);
+}

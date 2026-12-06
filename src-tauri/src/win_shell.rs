@@ -24,6 +24,16 @@ pub struct WindowGeometry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockWindowItem {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+    pub is_foreground: bool,
+    pub is_minimized: bool,
+    pub icon_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowLayoutSnapshot {
     pub id: String,
     pub name: String,
@@ -48,6 +58,7 @@ pub fn is_capturable_window(title: &str, width: i32, height: i32, is_own_window:
         "Configuración",
         "AetherShell",
         "AetherShell Island",
+        "AetherShell Dock",
         "AetherShell Spotlight",
     ];
     !ignored.iter().any(|&ex| trimmed.eq_ignore_ascii_case(ex))
@@ -82,7 +93,9 @@ mod platform {
     use std::path::PathBuf;
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, POINT, RECT, TRUE};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW,
+        MonitorFromWindow, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -91,12 +104,12 @@ mod platform {
         SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-        GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        DestroyIcon, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
+        GetIconInfo, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
-        SetWindowPos, ShowWindow, GWL_STYLE, HWND_BROADCAST, HWND_TOPMOST, SMTO_ABORTIFHUNG,
-        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-        WM_SETTINGCHANGE, WS_CAPTION,
+        SetForegroundWindow, SetWindowPos, ShowWindow, GWL_STYLE, HWND_BROADCAST, HWND_TOPMOST,
+        ICONINFO, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
+        SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_SETTINGCHANGE, WS_CAPTION,
     };
     use winreg::enums::*;
     use winreg::RegKey;
@@ -401,13 +414,268 @@ mod platform {
                         win.y,
                         win.width,
                         win.height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                            | SWP_NOACTIVATE,
                     );
                 }
                 restored += 1;
             }
         }
         restored
+    }
+
+    fn get_process_full_path_by_pid(pid: u32) -> String {
+        if pid == 0 {
+            return String::new();
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if handle.is_null() {
+                return String::new();
+            }
+            let mut buf = vec![0u16; 320];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..size as usize])
+        }
+    }
+
+    pub fn find_process_and_title_by_pid(target_pid: u32) -> (String, String) {
+        struct SearchCtx {
+            pid: u32,
+            title: String,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) == 0 {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let ctx = &mut *(lparam as *mut SearchCtx);
+            if pid != ctx.pid {
+                return TRUE;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len > 0 {
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                if copied > 0 {
+                    let t = String::from_utf16_lossy(&buf[..copied as usize]);
+                    if !t.trim().is_empty() {
+                        ctx.title = t;
+                        return FALSE;
+                    }
+                }
+            }
+            TRUE
+        }
+        let full_path = get_process_full_path_by_pid(target_pid);
+        let proc_name = std::path::Path::new(&full_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut ctx = SearchCtx {
+            pid: target_pid,
+            title: String::new(),
+        };
+        unsafe {
+            EnumWindows(Some(cb), &mut ctx as *mut SearchCtx as LPARAM);
+        }
+        (proc_name, ctx.title)
+    }
+
+    fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
+        use std::collections::HashMap;
+        use std::io::Cursor;
+        use std::sync::{Mutex, OnceLock};
+
+        static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(g) = cache.lock() {
+            if let Some(cached) = g.get(exe_path) {
+                return cached.clone();
+            }
+        }
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ExtractIconExW(
+                lpszFile: *const u16,
+                nIconIndex: i32,
+                phiconLarge: *mut windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+                phiconSmall: *mut windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+                nIcons: u32,
+            ) -> u32;
+        }
+
+        let computed = unsafe {
+            let wide = to_wide(exe_path);
+            let mut hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON =
+                std::ptr::null_mut();
+            let count = ExtractIconExW(wide.as_ptr(), 0, &mut hicon, std::ptr::null_mut(), 1);
+            if count == 0 || hicon.is_null() {
+                None
+            } else {
+                let mut icon_info: ICONINFO = std::mem::zeroed();
+                let ok_info = GetIconInfo(hicon, &mut icon_info) != 0;
+                let mut out: Option<String> = None;
+                if ok_info && !icon_info.hbmColor.is_null() {
+                    let mut bmp: BITMAP = std::mem::zeroed();
+                    if GetObjectW(
+                        icon_info.hbmColor as _,
+                        std::mem::size_of::<BITMAP>() as i32,
+                        &mut bmp as *mut _ as _,
+                    ) != 0
+                        && bmp.bmWidth > 0
+                        && bmp.bmHeight > 0
+                    {
+                        let w = bmp.bmWidth as u32;
+                        let h = bmp.bmHeight as u32;
+                        let mut bi: BITMAPINFO = std::mem::zeroed();
+                        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                        bi.bmiHeader.biWidth = bmp.bmWidth;
+                        bi.bmiHeader.biHeight = -bmp.bmHeight; // top-down
+                        bi.bmiHeader.biPlanes = 1;
+                        bi.bmiHeader.biBitCount = 32;
+                        bi.bmiHeader.biCompression = BI_RGB;
+                        let mut pixels = vec![0u8; (w * h * 4) as usize];
+                        let hdc = CreateCompatibleDC(std::ptr::null_mut());
+                        if !hdc.is_null() {
+                            let rows = GetDIBits(
+                                hdc,
+                                icon_info.hbmColor,
+                                0,
+                                h,
+                                pixels.as_mut_ptr() as _,
+                                &mut bi,
+                                DIB_RGB_COLORS,
+                            );
+                            DeleteDC(hdc);
+                            if rows > 0 {
+                                // BGRA -> RGBA
+                                for px in pixels.chunks_exact_mut(4) {
+                                    px.swap(0, 2);
+                                }
+                                if let Some(img) = image::RgbaImage::from_raw(w, h, pixels) {
+                                    let mut png_bytes = Vec::new();
+                                    if img
+                                        .write_to(
+                                            &mut Cursor::new(&mut png_bytes),
+                                            image::ImageFormat::Png,
+                                        )
+                                        .is_ok()
+                                    {
+                                        out = Some(crate::island_info::image_data_url(&png_bytes));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !icon_info.hbmColor.is_null() {
+                    DeleteObject(icon_info.hbmColor as _);
+                }
+                if !icon_info.hbmMask.is_null() {
+                    DeleteObject(icon_info.hbmMask as _);
+                }
+                DestroyIcon(hicon);
+                out
+            }
+        };
+
+        if let Ok(mut g) = cache.lock() {
+            g.insert(exe_path.to_string(), computed.clone());
+        }
+        computed
+    }
+
+    pub fn list_dock_windows() -> Vec<DockWindowItem> {
+        struct DockCtx {
+            fg: HWND,
+            own_pid: u32,
+            items: Vec<DockWindowItem>,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) == 0 {
+                return TRUE;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let ctx = &mut *(lparam as *mut DockCtx);
+            if pid == 0 || pid == ctx.own_pid {
+                return TRUE;
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if copied <= 0 {
+                return TRUE;
+            }
+            let title = String::from_utf16_lossy(&buf[..copied as usize]);
+            if !is_capturable_window(&title, 200, 200, false) {
+                return TRUE;
+            }
+            let full_path = get_process_full_path_by_pid(pid);
+            let proc_name = std::path::Path::new(&full_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if proc_name.eq_ignore_ascii_case("TextInputHost.exe")
+                || proc_name.eq_ignore_ascii_case("ApplicationFrameHost.exe")
+            {
+                return TRUE;
+            }
+            let icon_data_url = if !full_path.is_empty() {
+                extract_exe_icon_data_url(&full_path)
+            } else {
+                None
+            };
+            ctx.items.push(DockWindowItem {
+                hwnd: hwnd as isize,
+                title,
+                process_name: proc_name,
+                is_foreground: hwnd == ctx.fg,
+                is_minimized: IsIconic(hwnd) != 0,
+                icon_data_url,
+            });
+            TRUE
+        }
+        let mut ctx = DockCtx {
+            fg: unsafe { GetForegroundWindow() },
+            own_pid: std::process::id(),
+            items: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(Some(cb), &mut ctx as *mut DockCtx as LPARAM);
+        }
+        ctx.items.truncate(12);
+        ctx.items
+    }
+
+    pub fn focus_or_toggle_window(hwnd_raw: isize) -> Result<(), String> {
+        if hwnd_raw == 0 {
+            return Err("Ventana inválida".into());
+        }
+        unsafe {
+            let hwnd = hwnd_raw as HWND;
+            let fg = GetForegroundWindow();
+            if hwnd == fg && IsIconic(hwnd) == 0 {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            } else {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+        }
+        Ok(())
     }
 
     pub fn launch_system_target(target: &str) -> Result<String, String> {
@@ -445,6 +713,15 @@ mod platform {
 mod platform {
     use super::*;
 
+    pub fn find_process_and_title_by_pid(_target_pid: u32) -> (String, String) {
+        (String::new(), String::new())
+    }
+    pub fn list_dock_windows() -> Vec<DockWindowItem> {
+        Vec::new()
+    }
+    pub fn focus_or_toggle_window(_hwnd_raw: isize) -> Result<(), String> {
+        Ok(())
+    }
     pub fn set_windows_taskbar_light_theme(_light: bool) -> Result<(), String> {
         Ok(())
     }
@@ -485,8 +762,9 @@ mod platform {
 }
 
 pub use platform::{
-    capture_windows, cursor_position, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
-    is_taskbar_hidden, launch_system_target, restore_taskbar, restore_taskbar_if_hidden,
+    capture_windows, cursor_position, detect_fullscreen_or_game, find_process_and_title_by_pid,
+    focus_or_toggle_window, hide_taskbar, is_fast_boot_enabled, is_taskbar_hidden,
+    launch_system_target, list_dock_windows, restore_taskbar, restore_taskbar_if_hidden,
     restore_windows, set_fast_boot, set_topmost_rect_no_activate, set_windows_taskbar_light_theme,
 };
 

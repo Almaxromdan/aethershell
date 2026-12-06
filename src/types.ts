@@ -18,6 +18,7 @@ export interface AppSettings {
   autoPurgeRam: boolean;
   autoHideFullscreen: boolean;
   syncTaskbarTheme: boolean;
+  dockEnabled: boolean;
   tabOrder: IslandTab[];
   hiddenTabs: IslandTab[];
 }
@@ -196,9 +197,19 @@ export interface MediaNowPlaying {
   artist: string;
   source_app: string;
   source_label: string;
+  app_brand: string;
   position_sec: number;
   duration_sec: number;
   can_seek: boolean;
+}
+
+export interface DockWindowItem {
+  hwnd: number;
+  title: string;
+  process_name: string;
+  is_foreground: boolean;
+  is_minimized: boolean;
+  icon_data_url?: string | null;
 }
 
 export interface PowerBatteryInfo {

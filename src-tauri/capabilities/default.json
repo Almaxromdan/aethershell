@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capabilities for AetherShell Dynamic Island and centered Spotlight windows",
-  "windows": ["main", "spotlight"],
+  "description": "Capabilities for AetherShell Island, Floating Dock, and Spotlight windows",
+  "windows": ["main", "dock", "spotlight"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",

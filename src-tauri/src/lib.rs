@@ -33,11 +33,11 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use win_shell::{
-    capture_windows, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
-    is_taskbar_hidden, launch_system_target, restore_taskbar, restore_taskbar_if_hidden,
-    restore_windows, set_fast_boot, set_topmost_rect_no_activate, set_windows_taskbar_light_theme,
-    ShellIntegrationStatus,
-    WindowGeometry, WindowLayoutSnapshot,
+    capture_windows, detect_fullscreen_or_game, focus_or_toggle_window, hide_taskbar,
+    is_fast_boot_enabled, is_taskbar_hidden, launch_system_target, list_dock_windows,
+    restore_taskbar, restore_taskbar_if_hidden, restore_windows, set_fast_boot,
+    set_topmost_rect_no_activate, set_windows_taskbar_light_theme, DockWindowItem,
+    ShellIntegrationStatus, WindowGeometry, WindowLayoutSnapshot,
 };
 
 struct AppRuntimeState {
@@ -66,6 +66,60 @@ impl Default for SpotlightOpenPayload {
 
 static ISLAND_EDGE: AtomicU8 = AtomicU8::new(0); // 0 top, 1 bottom, 2 left, 3 right
 static FS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
+
+fn position_dock_window(window: &WebviewWindow, logical_w: f64) -> Result<(), String> {
+    let logical_h = 62.0_f64;
+    let monitor = window
+        .current_monitor()
+        .map_err(|e| e.to_string())?
+        .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(mon) = monitor {
+        let scale = mon.scale_factor();
+        let work = mon.work_area();
+        let w_clamped = logical_w.clamp(380.0, (work.size.width as f64 / scale) - 40.0);
+        let phys_w = (w_clamped * scale).round() as i32;
+        let phys_h = (logical_h * scale).round() as i32;
+        let margin = (10.0 * scale).round() as i32;
+        let x = work.position.x + (work.size.width as i32 - phys_w) / 2;
+        let y = work.position.y + work.size.height as i32 - phys_h - margin;
+        #[cfg(windows)]
+        if let Ok(hwnd) = window.hwnd() {
+            if set_topmost_rect_no_activate(hwnd.0 as isize, x, y, phys_w, phys_h) {
+                return Ok(());
+            }
+        }
+        let _ = window.set_size(Size::Logical(LogicalSize::new(w_clamped, logical_h)));
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_dock_mode(enabled: bool, width: Option<f64>, app: AppHandle) -> Result<(), String> {
+    DOCK_VISIBLE.store(enabled, Ordering::SeqCst);
+    if let Some(dock) = app.get_webview_window("dock") {
+        if enabled {
+            let _ = position_dock_window(&dock, width.unwrap_or(640.0));
+            let _ = dock.show();
+        } else {
+            let _ = dock.hide();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_dock_windows_cmd() -> Vec<DockWindowItem> {
+    tauri::async_runtime::spawn_blocking(list_dock_windows)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn focus_dock_window(hwnd: isize) -> Result<(), String> {
+    focus_or_toggle_window(hwnd)
+}
 
 #[tauri::command]
 fn set_island_geometry(mode: String, edge: String, app: AppHandle) -> Result<(), String> {
@@ -112,7 +166,17 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
         let work_cx = work.position.x + (work.size.width as i32 - phys_w) / 2;
         let work_cy = work.position.y + (work.size.height as i32 - phys_h) / 2;
         let (x, y) = match edge_id {
-            1 => (work_cx, work.position.y + work.size.height as i32 - phys_h),
+            1 => {
+                let dock_reserve = if DOCK_VISIBLE.load(Ordering::Relaxed) {
+                    (80.0 * scale).round() as i32
+                } else {
+                    0
+                };
+                (
+                    work_cx,
+                    work.position.y + work.size.height as i32 - phys_h - dock_reserve,
+                )
+            }
             2 => (work.position.x, work_cy),
             3 => (work.position.x + work.size.width as i32 - phys_w, work_cy),
             _ => (cx, mon_pos.y),
@@ -640,6 +704,9 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = position_island_window(&win, "compact", "top");
             }
+            if let Some(dock) = app.get_webview_window("dock") {
+                let _ = position_dock_window(&dock, 640.0);
+            }
 
             let _ = app.global_shortcut().register("Alt+Space");
 
@@ -742,6 +809,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            set_dock_mode,
+            list_dock_windows_cmd,
+            focus_dock_window,
             seek_media_position,
             get_media_thumbnail,
             get_system_volume_level,

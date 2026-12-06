@@ -287,6 +287,17 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() =>
                   onUpdateSettings({
                     ...settings,
+                    dockEnabled: !settings.dockEnabled,
+                  })
+                }
+              >
+                Burbuja Dock flotante inferior: {settings.dockEnabled ? "Activada" : "Oculta"}
+              </button>
+              <button
+                className="btn-ghost"
+                onClick={() =>
+                  onUpdateSettings({
+                    ...settings,
                     autoHideFullscreen: !settings.autoHideFullscreen,
                   })
                 }

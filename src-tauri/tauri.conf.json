@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AetherShell",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "identifier": "dev.almaxromdan.aethershell",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -16,6 +16,24 @@
         "title": "AetherShell Island",
         "width": 320,
         "height": 40,
+        "fullscreen": false,
+        "maximized": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focusable": true,
+        "shadow": false,
+        "resizable": false,
+        "center": false
+      },
+      {
+        "label": "dock",
+        "title": "AetherShell Dock",
+        "url": "/?window=dock",
+        "width": 640,
+        "height": 62,
+        "visible": true,
         "fullscreen": false,
         "maximized": false,
         "decorations": false,

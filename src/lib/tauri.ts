@@ -8,6 +8,7 @@ import type {
   ConversionResult,
   ConverterCapabilities,
   DiskAnalysis,
+  DockWindowItem,
   IslandLiveState,
   IslandEdge,
   IslandMode,
@@ -21,10 +22,12 @@ import type {
   WindowLayoutSnapshot,
 } from "../types";
 
-export const getWindowRole = (): "main" | "spotlight" => {
+export const getWindowRole = (): "main" | "dock" | "spotlight" => {
   if (typeof window === "undefined") return "main";
-  const params = new URLSearchParams(window.location.search);
-  return params.get("window") === "spotlight" ? "spotlight" : "main";
+  const w = new URLSearchParams(window.location.search).get("window");
+  if (w === "spotlight") return "spotlight";
+  if (w === "dock") return "dock";
+  return "main";
 };
 
 export const isTauriEnv = (): boolean =>
@@ -64,6 +67,10 @@ export async function pickDirectory(): Promise<string | null> {
 }
 
 export const api = {
+  setDockMode: (enabled: boolean, width?: number) =>
+    safeInvoke<void>("set_dock_mode", { enabled, width }),
+  listDockWindows: () => safeInvoke<DockWindowItem[]>("list_dock_windows_cmd"),
+  focusDockWindow: (hwnd: number) => safeInvoke<void>("focus_dock_window", { hwnd }),
   setIslandGeometry: (mode: IslandMode, edge: IslandEdge) =>
     safeInvoke<void>("set_island_geometry", { mode, edge }),
   getSpotlightPayload: () =>
