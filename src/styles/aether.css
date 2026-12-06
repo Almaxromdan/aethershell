@@ -250,11 +250,25 @@ pre {
 .is-vertical .island-compact-left,
 .is-vertical .island-compact-right {
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 .is-vertical .island-compact-title,
 .is-vertical .compact-cpu {
   display: none;
+}
+
+.vertical-clock {
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1.08;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+.is-vertical .vertical-clock {
+  display: flex;
 }
 
 .island-compact-title {
@@ -388,8 +402,50 @@ pre {
   background: var(--active-bg);
   border-color: var(--active-border);
 }
+.is-vertical .island-tabs {
+  gap: 2px;
+}
+.is-vertical .island-tab-btn {
+  padding: 5px 8px;
+}
 .is-vertical .island-tab-btn:not(.active) .tab-lbl {
   display: none;
+}
+.is-vertical .island-art {
+  width: 58px;
+  height: 58px;
+}
+.is-vertical .agenda-grid {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+.is-vertical .island-apps-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.is-vertical .dropzone-split {
+  grid-template-columns: 1fr;
+}
+
+.dropzone-split {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+}
+.dropzone-file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 108px;
+  overflow-y: auto;
+  margin-top: 6px;
+  text-align: left;
+}
+.sys-bars-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }
 
 .island-content {
@@ -642,7 +698,8 @@ pre {
   flex: 1;
 }
 .reminder-form input[type="time"] {
-  width: 84px;
+  width: 108px;
+  flex-shrink: 0;
   color-scheme: dark;
 }
 [data-theme="light"] .reminder-form input[type="time"] {

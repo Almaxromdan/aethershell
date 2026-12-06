@@ -150,6 +150,24 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                 style={{ width: 170, accentColor: "var(--accent)" }}
               />
             </div>
+
+            <div className="list-card" style={{ marginTop: 8 }}>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 600 }}>
+                  Sincronizar barra de tareas de Windows 11 con el tema
+                </div>
+                <div className="muted">
+                  Cambia automáticamente la barra de Windows a modo claro u oscuro junto con AetherShell
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.syncTaskbarTheme}
+                onChange={(e) =>
+                  onUpdateSettings({ ...settings, syncTaskbarTheme: e.target.checked })
+                }
+              />
+            </div>
           </div>
 
           {/* Island screen edge */}

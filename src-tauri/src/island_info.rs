@@ -284,7 +284,48 @@ mod platform {
             .ok()?
             .join()
             .ok()?;
-        manager.GetCurrentSession().ok()
+
+        let current = manager.GetCurrentSession().ok();
+        if let Some(ref s) = current {
+            let playing = s
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|i| i.PlaybackStatus().ok())
+                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                .unwrap_or(false);
+            if playing {
+                return current;
+            }
+        }
+
+        if let Ok(sessions) = manager.GetSessions() {
+            let count = sessions.Size().unwrap_or(0);
+            let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
+            for idx in 0..count {
+                if let Ok(s) = sessions.GetAt(idx) {
+                    let playing = s
+                        .GetPlaybackInfo()
+                        .ok()
+                        .and_then(|i| i.PlaybackStatus().ok())
+                        .map(|st| {
+                            st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                        })
+                        .unwrap_or(false);
+                    if playing {
+                        return Some(s);
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(s);
+                    }
+                }
+            }
+            if current.is_some() {
+                return current;
+            }
+            return fallback;
+        }
+
+        current
     }
 
     pub fn read_media_now_playing() -> MediaNowPlaying {
@@ -324,29 +365,42 @@ mod platform {
 
         if let Ok(props_op) = session.TryGetMediaPropertiesAsync() {
             if let Ok(props) = props_op.join() {
-                let title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
+                let raw_title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
                 let artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
-                if !title.trim().is_empty() {
-                    return MediaNowPlaying {
-                        has_session: true,
-                        is_playing,
-                        title,
-                        artist: if artist.trim().is_empty() {
-                            source_label.clone()
-                        } else {
-                            artist
-                        },
-                        source_app,
-                        source_label,
-                        position_sec,
-                        duration_sec,
-                        can_seek,
-                    };
-                }
+                let title = if raw_title.trim().is_empty() {
+                    source_label.clone()
+                } else {
+                    raw_title
+                };
+                return MediaNowPlaying {
+                    has_session: true,
+                    is_playing,
+                    title,
+                    artist: if artist.trim().is_empty() {
+                        source_label.clone()
+                    } else {
+                        artist
+                    },
+                    source_app,
+                    source_label,
+                    position_sec,
+                    duration_sec,
+                    can_seek,
+                };
             }
         }
 
-        empty_media()
+        MediaNowPlaying {
+            has_session: true,
+            is_playing,
+            title: source_label.clone(),
+            artist: source_label.clone(),
+            source_app,
+            source_label,
+            position_sec,
+            duration_sec,
+            can_seek,
+        }
     }
 
     pub fn read_media_thumbnail() -> Option<String> {
@@ -452,6 +506,16 @@ mod platform {
         }
     }
 
+    pub fn toggle_system_mute() -> Result<bool, String> {
+        let vol = endpoint_volume()?;
+        unsafe {
+            let muted = vol.GetMute().map_err(|e| e.to_string())?.as_bool();
+            let next = !muted;
+            vol.SetMute(next, std::ptr::null()).map_err(|e| e.to_string())?;
+            Ok(next)
+        }
+    }
+
     pub fn read_bluetooth_batteries() -> Vec<BluetoothBattery> {
         use std::os::windows::process::CommandExt;
         let script = "Get-PnpDevice -Class Bluetooth -Status OK -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2' -ErrorAction SilentlyContinue; if ($p -and $p.Data -ne $null) { \"$($_.FriendlyName)|$($p.Data)\" } }";
@@ -523,6 +587,9 @@ mod platform {
     pub fn set_system_volume(_level: f32) -> Result<(), String> {
         Ok(())
     }
+    pub fn toggle_system_mute() -> Result<bool, String> {
+        Ok(false)
+    }
     pub fn read_bluetooth_batteries() -> Vec<BluetoothBattery> {
         Vec::new()
     }
@@ -538,6 +605,7 @@ mod platform {
 
 pub use platform::{
     get_system_volume, read_bluetooth_batteries, seek_media, send_media_control, set_system_volume,
+    toggle_system_mute,
 };
 
 #[cfg(test)]

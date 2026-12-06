@@ -93,9 +93,10 @@ mod platform {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
         GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow,
-        GWL_STYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-        SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WS_CAPTION,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
+        SetWindowPos, ShowWindow, GWL_STYLE, HWND_BROADCAST, HWND_TOPMOST, SMTO_ABORTIFHUNG,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+        WM_SETTINGCHANGE, WS_CAPTION,
     };
     use winreg::enums::*;
     use winreg::RegKey;
@@ -106,6 +107,35 @@ mod platform {
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    pub fn set_windows_taskbar_light_theme(light: bool) -> Result<(), String> {
+        const PERSONALIZE_KEY: &str =
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu
+            .create_subkey(PERSONALIZE_KEY)
+            .map_err(|e| format!("No se pudo abrir Personalize: {e}"))?;
+        let val: u32 = if light { 1 } else { 0 };
+        key.set_value("SystemUsesLightTheme", &val)
+            .map_err(|e| format!("No se pudo actualizar SystemUsesLightTheme: {e}"))?;
+        key.set_value("AppsUseLightTheme", &val)
+            .map_err(|e| format!("No se pudo actualizar AppsUseLightTheme: {e}"))?;
+
+        unsafe {
+            let param = to_wide("ImmersiveColorSet");
+            let mut result = 0usize;
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                param.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                250,
+                &mut result,
+            );
+        }
+        Ok(())
     }
 
     pub fn set_topmost_rect_no_activate(hwnd_raw: isize, x: i32, y: i32, w: i32, h: i32) -> bool {
@@ -415,6 +445,9 @@ mod platform {
 mod platform {
     use super::*;
 
+    pub fn set_windows_taskbar_light_theme(_light: bool) -> Result<(), String> {
+        Ok(())
+    }
     pub fn set_topmost_rect_no_activate(_hwnd: isize, _x: i32, _y: i32, _w: i32, _h: i32) -> bool {
         false
     }
@@ -454,7 +487,7 @@ mod platform {
 pub use platform::{
     capture_windows, cursor_position, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
     is_taskbar_hidden, launch_system_target, restore_taskbar, restore_taskbar_if_hidden,
-    restore_windows, set_fast_boot, set_topmost_rect_no_activate,
+    restore_windows, set_fast_boot, set_topmost_rect_no_activate, set_windows_taskbar_light_theme,
 };
 
 #[cfg(test)]

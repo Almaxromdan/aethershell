@@ -14,8 +14,8 @@ use files_ops::{
 };
 use island_info::{
     empty_media, get_system_volume, new_island_cache, read_bluetooth_batteries, seek_media,
-    send_media_control, set_system_volume, spawn_island_background_worker, BluetoothBattery,
-    IslandLiveState, PowerBatteryInfo, SharedIslandCache,
+    send_media_control, set_system_volume, spawn_island_background_worker, toggle_system_mute,
+    BluetoothBattery, IslandLiveState, PowerBatteryInfo, SharedIslandCache,
 };
 use launcher::{query_launcher, LauncherResult};
 use std::fs;
@@ -35,7 +35,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use win_shell::{
     capture_windows, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
     is_taskbar_hidden, launch_system_target, restore_taskbar, restore_taskbar_if_hidden,
-    restore_windows, set_fast_boot, set_topmost_rect_no_activate, ShellIntegrationStatus,
+    restore_windows, set_fast_boot, set_topmost_rect_no_activate, set_windows_taskbar_light_theme,
+    ShellIntegrationStatus,
     WindowGeometry, WindowLayoutSnapshot,
 };
 
@@ -77,10 +78,10 @@ fn set_island_geometry(mode: String, edge: String, app: AppHandle) -> Result<(),
 fn island_dims(mode: &str, edge: &str) -> (f64, f64) {
     let vertical = edge == "left" || edge == "right";
     match (mode, vertical) {
-        ("expanded", false) => (580.0, 326.0),
-        ("expanded", true) => (460.0, 420.0),
+        ("expanded", false) => (580.0, 294.0),
+        ("expanded", true) => (376.0, 470.0),
         (_, false) => (320.0, 40.0),
-        (_, true) => (44.0, 200.0),
+        (_, true) => (50.0, 176.0),
     }
 }
 
@@ -103,16 +104,17 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
         let scale = mon.scale_factor();
         let mon_pos = mon.position();
         let mon_size = mon.size();
+        let work = mon.work_area();
         let phys_w = (logical_w * scale).round() as i32;
         let phys_h = (logical_h * scale).round() as i32;
         let mw = mon_size.width as i32;
-        let mh = mon_size.height as i32;
         let cx = mon_pos.x + (mw - phys_w) / 2;
-        let cy = mon_pos.y + (mh - phys_h) / 2;
+        let work_cx = work.position.x + (work.size.width as i32 - phys_w) / 2;
+        let work_cy = work.position.y + (work.size.height as i32 - phys_h) / 2;
         let (x, y) = match edge_id {
-            1 => (cx, mon_pos.y + mh - phys_h),
-            2 => (mon_pos.x, cy),
-            3 => (mon_pos.x + mw - phys_w, cy),
+            1 => (work_cx, work.position.y + work.size.height as i32 - phys_h),
+            2 => (work.position.x, work_cy),
+            3 => (work.position.x + work.size.width as i32 - phys_w, work_cy),
             _ => (cx, mon_pos.y),
         };
 
@@ -160,6 +162,20 @@ async fn get_system_volume_level() -> Result<f32, String> {
 #[tauri::command]
 async fn set_system_volume_level(level: f32) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || set_system_volume(level))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn toggle_system_mute_cmd() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(toggle_system_mute)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn sync_windows_taskbar_theme(light: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || set_windows_taskbar_light_theme(light))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -730,6 +746,8 @@ pub fn run() {
             get_media_thumbnail,
             get_system_volume_level,
             set_system_volume_level,
+            toggle_system_mute_cmd,
+            sync_windows_taskbar_theme,
             get_bluetooth_batteries,
             get_spotlight_payload,
             set_island_geometry,

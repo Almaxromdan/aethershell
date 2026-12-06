@@ -76,6 +76,9 @@ export const api = {
   getSystemVolume: () => safeInvoke<number>("get_system_volume_level"),
   setSystemVolume: (level: number) =>
     safeInvoke<void>("set_system_volume_level", { level }),
+  toggleSystemMute: () => safeInvoke<boolean>("toggle_system_mute_cmd"),
+  syncWindowsTaskbarTheme: (light: boolean) =>
+    safeInvoke<void>("sync_windows_taskbar_theme", { light }),
   getBluetoothBatteries: () =>
     safeInvoke<BluetoothBattery[]>("get_bluetooth_batteries"),
   openSpotlightModule: (module: string, droppedFiles?: string[]) =>

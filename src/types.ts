@@ -17,6 +17,7 @@ export interface AppSettings {
   glassOpacity: number;
   autoPurgeRam: boolean;
   autoHideFullscreen: boolean;
+  syncTaskbarTheme: boolean;
   tabOrder: IslandTab[];
   hiddenTabs: IslandTab[];
 }

@@ -36,6 +36,7 @@ import {
   Trash2,
   Upload,
   Volume2,
+  VolumeX,
   X,
   Zap,
 } from "lucide-react";
@@ -72,6 +73,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   glassOpacity: 0.72,
   autoPurgeRam: false,
   autoHideFullscreen: true,
+  syncTaskbarTheme: true,
   tabOrder: ["media", "dropzone", "system", "calendar", "apps"],
   hiddenTabs: [],
 };
@@ -205,6 +207,7 @@ export function App() {
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
   const [jumpText, setJumpText] = useState("");
   const [volume, setVolume] = useState(0.5);
+  const [isMuted, setIsMuted] = useState(false);
   const [btBatteries, setBtBatteries] = useState<BluetoothBattery[]>([]);
   const btFetchedRef = useRef(0);
 
@@ -262,6 +265,12 @@ export function App() {
     document.documentElement.setAttribute("data-theme", settings.theme);
     document.documentElement.style.setProperty("--glass-alpha", String(settings.glassOpacity));
   }, [settings.theme, settings.glassOpacity]);
+
+  // Sync Windows 11 taskbar theme with AetherShell light/dark mode
+  useEffect(() => {
+    if (!isTauriEnv() || windowRole !== "main" || !settings.syncTaskbarTheme) return;
+    api.syncWindowsTaskbarTheme(settings.theme === "light").catch(() => {});
+  }, [settings.theme, settings.syncTaskbarTheme, windowRole]);
 
   // Sync auto-hide fullscreen preference to Rust
   useEffect(() => {
@@ -744,7 +753,21 @@ export function App() {
 
   const handleVolume = (v: number) => {
     setVolume(v);
+    if (v > 0 && isMuted) setIsMuted(false);
     if (isTauriEnv()) api.setSystemVolume(v).catch(() => {});
+  };
+
+  const handleToggleMute = async () => {
+    if (!isTauriEnv()) {
+      setIsMuted((m) => !m);
+      return;
+    }
+    try {
+      const next = await api.toggleSystemMute();
+      setIsMuted(next);
+    } catch {
+      // ignore
+    }
   };
 
   const handleQuickPurgeRam = async () => {
@@ -802,6 +825,8 @@ export function App() {
   const deleteReminder = (id: string) => persistReminders(remindersRef.current.filter((r) => r.id !== id));
 
   const timeFormatted = now.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
+  const hourStr = pad2(now.getHours());
+  const minStr = pad2(now.getMinutes());
   const ergoMins = Math.floor(secondsUntilBreak / 60);
   const ergoSecs = secondsUntilBreak % 60;
   const timerRemaining = timerEnd === null ? null : Math.max(0, Math.ceil((timerEnd - now.getTime()) / 1000));
@@ -1031,6 +1056,19 @@ export function App() {
           <>
             <div className="island-compact-left">
               {thumb && media.has_session ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
+              {vertical && !media.has_session && (
+                <div className="vertical-clock">
+                  <span>{hourStr}</span>
+                  <span>{minStr}</span>
+                </div>
+              )}
+              {vertical && media.has_session && (
+                <div className={`eq-bars ${media.is_playing ? "playing" : "paused"}`}>
+                  <span className="eq-bar" />
+                  <span className="eq-bar" />
+                  <span className="eq-bar" />
+                </div>
+              )}
               {toast ? (
                 <span className="island-compact-title compact-toast">{toast}</span>
               ) : timerRemaining !== null ? (
@@ -1076,6 +1114,7 @@ export function App() {
                 </svg>
               </div>
               {!vertical && (settings.edge === "bottom" ? <ChevronUp size={13} /> : <ChevronDown size={13} />)}
+              {vertical && (settings.edge === "left" ? <ChevronRight size={13} /> : <ChevronLeft size={13} />)}
             </div>
           </>
         ) : (
@@ -1198,15 +1237,22 @@ export function App() {
                       </button>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <Volume2 size={14} />
+                      <button
+                        className="island-tab-btn"
+                        style={{ padding: "3px 5px" }}
+                        onClick={handleToggleMute}
+                        title={isMuted ? "Activar sonido" : "Silenciar"}
+                      >
+                        {isMuted || volume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                      </button>
                       <input
                         className="vol-slider"
                         type="range"
                         min={0}
                         max={1}
                         step={0.02}
-                        value={volume}
-                        style={{ "--pct": `${volume * 100}%` } as CSSProperties}
+                        value={isMuted ? 0 : volume}
+                        style={{ "--pct": `${(isMuted ? 0 : volume) * 100}%` } as CSSProperties}
                         onChange={(e) => handleVolume(Number(e.target.value))}
                         title="Volumen del sistema"
                       />
@@ -1216,18 +1262,37 @@ export function App() {
               )}
 
               {activeTab === "dropzone" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", justifyContent: "space-between" }}>
-                  <div className="dropzone-box" style={{ padding: "18px 12px" }} onClick={handlePickDropzoneFiles}>
-                    <div style={{ fontWeight: 650, fontSize: 13 }}>
+                <div className="dropzone-split">
+                  <div
+                    className="dropzone-box"
+                    style={{ padding: "12px", display: "flex", flexDirection: "column", justifyContent: "center" }}
+                    onClick={handlePickDropzoneFiles}
+                  >
+                    <div style={{ fontWeight: 650, fontSize: 12.5 }}>
                       {droppedFiles.length > 0
-                        ? `${droppedFiles.length} archivo(s) listos en Dropzone`
-                        : "Suelta archivos aquí o haz clic para cargar"}
+                        ? `${droppedFiles.length} archivo(s) listos`
+                        : "Suelta archivos o haz clic"}
                     </div>
-                    <div className="muted" style={{ fontSize: 11.5, marginTop: 3 }}>
-                      Convierte offline o renombra en lote
-                    </div>
+                    {droppedFiles.length === 0 ? (
+                      <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+                        Word, video, imágenes, Markdown o lotes
+                      </div>
+                    ) : (
+                      <div className="dropzone-file-list">
+                        {droppedFiles.map((f) => (
+                          <div
+                            key={f}
+                            className="muted mono"
+                            style={{ fontSize: 10.5, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
+                          >
+                            • {f.split(/[/\\]/).pop()}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <div style={{ display: "flex", gap: 8 }}>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, justifyContent: "space-between" }}>
                     <button className="btn-primary" style={{ flex: 1 }} onClick={() => openModuleInCenter("converter")}>
                       <FileType size={14} /> Convertir Offline
                     </button>
@@ -1235,8 +1300,8 @@ export function App() {
                       <FolderKanban size={14} /> Renombrar / Disco
                     </button>
                     {droppedFiles.length > 0 && (
-                      <button className="btn-ghost" onClick={() => setDroppedFiles([])} title="Vaciar lista">
-                        <Trash2 size={14} />
+                      <button className="btn-ghost" style={{ padding: "5px 8px" }} onClick={() => setDroppedFiles([])}>
+                        <Trash2 size={13} /> Vaciar lista
                       </button>
                     )}
                   </div>
@@ -1244,29 +1309,61 @@ export function App() {
               )}
 
               {activeTab === "system" && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 9, height: "100%", justifyContent: "space-between" }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
-                    <span className="pill pill-cyan">
-                      CPU {snapshot.cpu_percent.toFixed(0)}% · RAM {snapshot.ram_used_gb}/{snapshot.ram_total_gb} GB
-                    </span>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, height: "100%", justifyContent: "space-between" }}>
+                  <div className="sys-bars-row">
+                    <div>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginBottom: 3 }}>
+                        <span className="muted">CPU</span>
+                        <strong className="mono">{snapshot.cpu_percent.toFixed(0)}%</strong>
+                      </div>
+                      <div className="meter-track">
+                        <div
+                          className={`meter-fill ${snapshot.cpu_percent > 80 ? "meter-fill-danger" : ""}`}
+                          style={{ transform: `scaleX(${Math.min(1, snapshot.cpu_percent / 100)})` }}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginBottom: 3 }}>
+                        <span className="muted">RAM</span>
+                        <strong className="mono">
+                          {snapshot.ram_used_gb}/{snapshot.ram_total_gb} GB
+                        </strong>
+                      </div>
+                      <div className="meter-track">
+                        <div
+                          className={`meter-fill ${snapshot.ram_percent > 85 ? "meter-fill-warn" : ""}`}
+                          style={{ transform: `scaleX(${Math.min(1, snapshot.ram_percent / 100)})` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <span className="pill">
                       <BatteryCharging size={12} /> {liveState.power.battery_percent}%
                     </span>
+                    {snapshot.disks[0] && (
+                      <span className="pill">
+                        {snapshot.disks[0].mount_point} {snapshot.disks[0].free_gb} GB libres
+                      </span>
+                    )}
                     {btBatteries.map((b) => (
                       <span key={b.name} className="pill" title="Batería del dispositivo Bluetooth">
                         <Bluetooth size={12} /> {b.name} {b.percent}%
                       </span>
                     ))}
                   </div>
+
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
                     {PROFILES.map((p) => (
                       <button
                         key={p.id}
                         className={`profile-tile ${activeProfile === p.id ? "active" : ""}`}
-                        style={{ padding: "8px 8px" }}
+                        style={{ padding: "7px 8px" }}
                         onClick={() => handleSelectProfile(p.id)}
                       >
-                        <div style={{ fontSize: 12, fontWeight: 650 }}>{p.label}</div>
+                        <div style={{ fontSize: 11.5, fontWeight: 650 }}>{p.label}</div>
                       </button>
                     ))}
                   </div>
@@ -1300,13 +1397,26 @@ export function App() {
                         <ChevronLeft size={13} />
                       </button>
                       <span>{viewMonth.toLocaleDateString("es-ES", { month: "long", year: "numeric" })}</span>
-                      <button
-                        className="island-tab-btn"
-                        style={{ padding: "2px 6px" }}
-                        onClick={() => setViewMonth(new Date(viewMonth.getFullYear(), viewMonth.getMonth() + 1, 1))}
-                      >
-                        <ChevronRight size={13} />
-                      </button>
+                      <div style={{ display: "flex", gap: 2 }}>
+                        <button
+                          className="island-tab-btn"
+                          style={{ padding: "2px 6px", fontSize: 10.5 }}
+                          onClick={() => {
+                            const t = new Date();
+                            setViewMonth(new Date(t.getFullYear(), t.getMonth(), 1));
+                            setSelectedDate(ymd(t));
+                          }}
+                        >
+                          Hoy
+                        </button>
+                        <button
+                          className="island-tab-btn"
+                          style={{ padding: "2px 6px" }}
+                          onClick={() => setViewMonth(new Date(viewMonth.getFullYear(), viewMonth.getMonth() + 1, 1))}
+                        >
+                          <ChevronRight size={13} />
+                        </button>
+                      </div>
                     </div>
                     <div className="mini-cal-grid">
                       {WEEK_DAYS.map((d) => (
@@ -1400,39 +1510,53 @@ export function App() {
               )}
 
               {activeTab === "apps" && (
-                <div className="island-apps-grid">
-                  <button className="island-app-tile" onClick={() => openModuleInCenter("launcher")}>
-                    <Command size={16} />
-                    <span>Alt+Espacio</span>
-                  </button>
-                  <button className="island-app-tile" onClick={() => openModuleInCenter("clipboard")}>
-                    <Clipboard size={16} />
-                    <span>Portapapeles</span>
-                  </button>
-                  <button className="island-app-tile" onClick={() => openModuleInCenter("monitor")}>
-                    <Activity size={16} />
-                    <span>Monitor/RAM</span>
-                  </button>
-                  <button className="island-app-tile" onClick={() => openModuleInCenter("converter")}>
-                    <FileType size={16} />
-                    <span>Convertidor</span>
-                  </button>
-                  <button className="island-app-tile" onClick={() => openModuleInCenter("files")}>
-                    <FolderKanban size={16} />
-                    <span>Descargas</span>
-                  </button>
-                  <button className="island-app-tile" onClick={() => openModuleInCenter("ergonomics")}>
-                    <Sliders size={16} />
-                    <span>Layouts</span>
-                  </button>
-                  <button className="island-app-tile" onClick={() => api.launchAppTarget("explorer").catch(() => {})}>
-                    <Folder size={16} />
-                    <span>Explorador</span>
-                  </button>
-                  <button className="island-app-tile" onClick={() => api.launchAppTarget("terminal").catch(() => {})}>
-                    <Terminal size={16} />
-                    <span>Terminal</span>
-                  </button>
+                <div style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", height: "100%", gap: 8 }}>
+                  <div className="island-apps-grid">
+                    <button className="island-app-tile" onClick={() => openModuleInCenter("launcher")}>
+                      <Command size={16} />
+                      <span>Alt+Espacio</span>
+                    </button>
+                    <button className="island-app-tile" onClick={() => openModuleInCenter("clipboard")}>
+                      <Clipboard size={16} />
+                      <span>Portapapeles ({clipboard.length})</span>
+                    </button>
+                    <button className="island-app-tile" onClick={() => openModuleInCenter("monitor")}>
+                      <Activity size={16} />
+                      <span>Monitor/RAM</span>
+                    </button>
+                    <button className="island-app-tile" onClick={() => openModuleInCenter("converter")}>
+                      <FileType size={16} />
+                      <span>Convertidor</span>
+                    </button>
+                    <button className="island-app-tile" onClick={() => openModuleInCenter("files")}>
+                      <FolderKanban size={16} />
+                      <span>Descargas</span>
+                    </button>
+                    <button className="island-app-tile" onClick={() => openModuleInCenter("ergonomics")}>
+                      <Sliders size={16} />
+                      <span>Layouts</span>
+                    </button>
+                    <button className="island-app-tile" onClick={() => api.launchAppTarget("explorer").catch(() => {})}>
+                      <Folder size={16} />
+                      <span>Explorador</span>
+                    </button>
+                    <button className="island-app-tile" onClick={() => api.launchAppTarget("terminal").catch(() => {})}>
+                      <Terminal size={16} />
+                      <span>Terminal</span>
+                    </button>
+                  </div>
+                  {clipboard[0] && (
+                    <button
+                      className="list-card"
+                      style={{ width: "100%", padding: "6px 10px", cursor: "pointer", textAlign: "left" }}
+                      onClick={() => openModuleInCenter("clipboard")}
+                    >
+                      <span className="muted" style={{ fontSize: 11, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        Último copiado: <strong style={{ color: "var(--text-primary)" }}>{clipboard[0].preview}</strong>
+                      </span>
+                      <span className="pill" style={{ fontSize: 10, padding: "2px 7px" }}>Abrir</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
