@@ -1,6 +1,7 @@
 mod clipboard_mgr;
 mod converter;
 mod files_ops;
+mod island_info;
 mod launcher;
 mod sys_monitor;
 mod win_shell;
@@ -11,6 +12,7 @@ use files_ops::{
     analyze_disk_space, apply_batch_rename, apply_downloads_organize, preview_batch_rename,
     preview_downloads_organize, BatchRenameRule, DiskAnalysis, OrganizePlan, RenamePreviewItem,
 };
+use island_info::{get_island_live_state, send_media_control, IslandLiveState};
 use launcher::{query_launcher, LauncherResult};
 use std::fs;
 use std::path::PathBuf;
@@ -19,7 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sys_monitor::{capture_system_snapshot, MonitorState, SystemSnapshot};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, Size, State,
+    WebviewWindow,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use win_shell::{
     capture_windows, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
@@ -32,6 +37,52 @@ struct AppRuntimeState {
     low_power_override: AtomicBool,
     last_organize_moves: Mutex<Vec<(String, String)>>,
     layouts_file: PathBuf,
+}
+
+#[tauri::command]
+fn set_island_geometry(mode: String, window: WebviewWindow) -> Result<(), String> {
+    position_island_window(&window, &mode)
+}
+
+fn position_island_window(window: &WebviewWindow, mode: &str) -> Result<(), String> {
+    let (logical_w, logical_h, top_offset_logical) = match mode {
+        "expanded" => (560.0_f64, 248.0_f64, 8.0_f64),
+        "drawer" => (880.0_f64, 620.0_f64, 18.0_f64),
+        _ => (340.0_f64, 48.0_f64, 8.0_f64),
+    };
+
+    let monitor = window
+        .current_monitor()
+        .map_err(|e| e.to_string())?
+        .or_else(|| window.primary_monitor().ok().flatten());
+
+    window
+        .set_size(Size::Logical(LogicalSize::new(logical_w, logical_h)))
+        .map_err(|e| e.to_string())?;
+
+    if let Some(mon) = monitor {
+        let scale = mon.scale_factor();
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+        let phys_w = (logical_w * scale).round() as i32;
+        let x = mon_pos.x + ((mon_size.width as i32 - phys_w) / 2);
+        let y = mon_pos.y + (top_offset_logical * scale).round() as i32;
+        window
+            .set_position(PhysicalPosition::new(x, y))
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn get_island_live() -> IslandLiveState {
+    get_island_live_state()
+}
+
+#[tauri::command]
+fn control_media(action: String) -> Result<(), String> {
+    send_media_control(&action)
 }
 
 #[tauri::command]
@@ -298,6 +349,7 @@ pub fn run() {
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
                         if let Some(win) = app.get_webview_window("main") {
+                            let _ = position_island_window(&win, "drawer");
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
@@ -315,6 +367,11 @@ pub fn run() {
         .manage(clipboard_store.clone())
         .manage(monitor_state)
         .setup(move |app| {
+            // Position floating Dynamic Island at top-center of primary monitor
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = position_island_window(&win, "compact");
+            }
+
             // Safely hide native Windows 11 taskbar (reversible)
             hide_taskbar();
 
@@ -348,6 +405,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            set_island_geometry,
+            get_island_live,
+            control_media,
             get_shell_status,
             toggle_taskbar_hidden,
             set_fast_boot_mode,

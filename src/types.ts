@@ -147,3 +147,27 @@ export interface ProfileMeta {
   telemetryMs: number;
   ergoActive: boolean;
 }
+
+export type IslandMode = "compact" | "expanded" | "drawer";
+
+export type IslandTab = "media" | "dropzone" | "system" | "calendar" | "apps";
+
+export interface MediaNowPlaying {
+  has_session: boolean;
+  is_playing: boolean;
+  title: string;
+  artist: string;
+  source_app: string;
+}
+
+export interface PowerBatteryInfo {
+  has_battery: boolean;
+  battery_percent: number;
+  is_charging: boolean;
+  device_label: string;
+}
+
+export interface IslandLiveState {
+  media: MediaNowPlaying;
+  power: PowerBatteryInfo;
+}

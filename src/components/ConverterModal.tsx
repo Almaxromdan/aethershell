@@ -4,6 +4,7 @@ import { api, isTauriEnv, pickFiles } from "../lib/tauri";
 import type { ConversionResult, ConverterCapabilities } from "../types";
 
 interface ConverterModalProps {
+  initialFiles?: string[];
   onClose: () => void;
 }
 
@@ -17,8 +18,8 @@ const presets = [
   { label: "Markdown / TXT → HTML", target: "html", hint: "Documento HTML5 con estilo oscuro" },
 ];
 
-const ConverterModal: React.FC<ConverterModalProps> = ({ onClose }) => {
-  const [selectedFiles, setSelectedFiles] = useState<string[]>([]);
+const ConverterModal: React.FC<ConverterModalProps> = ({ initialFiles, onClose }) => {
+  const [selectedFiles, setSelectedFiles] = useState<string[]>(initialFiles ?? []);
   const [targetFormat, setTargetFormat] = useState("pdf");
   const [caps, setCaps] = useState<ConverterCapabilities | null>(null);
   const [busy, setBusy] = useState(false);

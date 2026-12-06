@@ -4,14 +4,15 @@ import { api, formatBytes, isTauriEnv, pickDirectory, pickFiles } from "../lib/t
 import type { BatchRenameRule, DiskAnalysis, OrganizePlan, RenamePreviewItem } from "../types";
 
 interface FilesModalProps {
+  initialFiles?: string[];
   onClose: () => void;
 }
 
-const FilesModal: React.FC<FilesModalProps> = ({ onClose }) => {
+const FilesModal: React.FC<FilesModalProps> = ({ initialFiles, onClose }) => {
   const [tab, setTab] = useState<"rename" | "downloads" | "disk">("rename");
 
   // Batch rename state
-  const [files, setFiles] = useState<string[]>([]);
+  const [files, setFiles] = useState<string[]>(initialFiles ?? []);
   const [rule, setRule] = useState<BatchRenameRule>({
     prefix: "",
     suffix: "",

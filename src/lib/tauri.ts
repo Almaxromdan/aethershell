@@ -7,6 +7,8 @@ import type {
   ConversionResult,
   ConverterCapabilities,
   DiskAnalysis,
+  IslandLiveState,
+  IslandMode,
   LauncherResult,
   OrganizePlan,
   RenamePreviewItem,
@@ -53,6 +55,11 @@ export async function pickDirectory(): Promise<string | null> {
 }
 
 export const api = {
+  setIslandGeometry: (mode: IslandMode) =>
+    safeInvoke<void>("set_island_geometry", { mode }),
+  getIslandLive: () => safeInvoke<IslandLiveState>("get_island_live"),
+  controlMedia: (action: "play_pause" | "next" | "prev") =>
+    safeInvoke<void>("control_media", { action }),
   getShellStatus: () => safeInvoke<ShellIntegrationStatus>("get_shell_status"),
   toggleTaskbarHidden: (hide: boolean) =>
     safeInvoke<boolean>("toggle_taskbar_hidden", { hide }),
