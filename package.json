@@ -1,7 +1,7 @@
 {
   "name": "aethershell",
   "private": true,
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "description": "AetherShell - Futuristic dark desktop shell and productivity suite for Windows 11",
   "scripts": {

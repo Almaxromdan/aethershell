@@ -73,11 +73,18 @@ pub fn spawn_island_background_worker(cache: SharedIslandCache, low_power: Arc<A
             let mut smtc_mgr: Option<
                 windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager,
             > = None;
+            #[cfg(windows)]
+            let mut last_smtc_probe: Option<std::time::Instant> = None;
 
             loop {
                 #[cfg(windows)]
                 let media = {
-                    if smtc_mgr.is_none() {
+                    if smtc_mgr.is_none()
+                        && last_smtc_probe
+                            .map(|t| t.elapsed() >= Duration::from_secs(30))
+                            .unwrap_or(true)
+                    {
+                        last_smtc_probe = Some(std::time::Instant::now());
                         smtc_mgr = platform::acquire_smtc_manager();
                     }
                     let from_smtc = smtc_mgr
@@ -252,6 +259,9 @@ pub fn clean_browser_media_title(raw_title: &str) -> (String, Option<&'static st
         " - Opera GX",
         " - Opera",
         " - Mozilla Firefox",
+        " - Vivaldi",
+        " - Arc",
+        " - Chromium",
     ];
     for suf in browser_suffixes {
         if let Some(stripped) = t.strip_suffix(suf) {
@@ -266,6 +276,67 @@ pub fn clean_browser_media_title(raw_title: &str) -> (String, Option<&'static st
         return (stripped.trim().to_string(), Some("YouTube"));
     }
     (t, None)
+}
+
+fn score_media_window_title(title: &str) -> u8 {
+    let lower = title.to_lowercase();
+    if lower.contains(" - youtube music") || lower.contains(" - youtube") {
+        return 3;
+    }
+    let media_hints = [
+        "spotify",
+        "soundcloud",
+        "twitch",
+        "netflix",
+        "deezer",
+        "tidal",
+        "apple music",
+        "prime video",
+        "▶",
+    ];
+    if media_hints.iter().any(|h| lower.contains(h)) {
+        return 2;
+    }
+    1
+}
+
+/// Picks the most likely media-playing window title from visible windows of a process.
+pub fn pick_best_browser_window_title(titles: &[String]) -> Option<String> {
+    let mut best: Option<(u8, &str)> = None;
+    for raw in titles {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let score = score_media_window_title(trimmed);
+        if best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, trimmed));
+            if score == 3 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, t)| t.to_string())
+}
+
+/// Resolves a window title from an audio PID, falling back to process-name window enumeration
+/// when the WASAPI session belongs to a headless browser audio subprocess.
+pub fn resolve_media_window_title<F>(
+    direct_title: &str,
+    proc_name: &str,
+    enumerate_by_proc: F,
+) -> String
+where
+    F: FnOnce(&str) -> Vec<String>,
+{
+    if !direct_title.trim().is_empty() {
+        return direct_title.trim().to_string();
+    }
+    if proc_name.trim().is_empty() {
+        return String::new();
+    }
+    let candidates = enumerate_by_proc(proc_name);
+    pick_best_browser_window_title(&candidates).unwrap_or_default()
 }
 
 pub fn ticks_to_sec(ticks: i64) -> f64 {
@@ -368,12 +439,30 @@ mod platform {
         }
     }
 
+    macro_rules! await_async {
+        ($op:expr, $timeout_ms:expr) => {{
+            let op = &$op;
+            let start = std::time::Instant::now();
+            let limit = Duration::from_millis($timeout_ms);
+            loop {
+                match op.Status() {
+                    Ok(st) if st.0 == 1 => break op.GetResults().ok(),
+                    Ok(st) if st.0 != 0 => break None,
+                    Err(_) => break None,
+                    _ => {}
+                }
+                if start.elapsed() >= limit {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }};
+    }
+
     pub fn acquire_smtc_manager() -> Option<GlobalSystemMediaTransportControlsSessionManager> {
         init_winrt_mta();
-        GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-            .ok()?
-            .join()
-            .ok()
+        let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().ok()?;
+        await_async!(op, 350)
     }
 
     fn pick_session(
@@ -460,7 +549,7 @@ mod platform {
             .unwrap_or((0.0, 0.0));
 
         if let Ok(props_op) = session.TryGetMediaPropertiesAsync() {
-            if let Ok(props) = props_op.join() {
+            if let Some(props) = await_async!(props_op, 250) {
                 let raw_title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
                 let artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
                 let (cleaned_title, platform_hint) = clean_browser_media_title(&raw_title);
@@ -513,6 +602,86 @@ mod platform {
         }
     }
 
+    /// Enumerates visible top-level window titles (in Z-order) belonging to processes
+    /// whose executable filename matches `target_proc_name` (case-insensitive).
+    fn find_window_titles_by_process_name(target_proc_name: &str) -> Vec<String> {
+        use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, TRUE};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+            IsWindowVisible,
+        };
+
+        struct SearchCtx {
+            target_lower: String,
+            titles: Vec<String>,
+        }
+
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) == 0 {
+                return TRUE;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return TRUE;
+            }
+
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if handle.is_null() {
+                return TRUE;
+            }
+            let mut path_buf = vec![0u16; 320];
+            let mut size = path_buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 || size == 0 {
+                return TRUE;
+            }
+
+            let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
+            let proc_name = std::path::Path::new(&full_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+
+            let ctx = &mut *(lparam as *mut SearchCtx);
+            if proc_name != ctx.target_lower {
+                return TRUE;
+            }
+
+            let mut title_buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            if copied > 0 {
+                let title = String::from_utf16_lossy(&title_buf[..copied as usize]);
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    ctx.titles.push(trimmed.to_string());
+                }
+            }
+            TRUE
+        }
+
+        let target_lower = target_proc_name.trim().to_lowercase();
+        if target_lower.is_empty() {
+            return Vec::new();
+        }
+        let mut ctx = SearchCtx {
+            target_lower,
+            titles: Vec::new(),
+        };
+        unsafe {
+            EnumWindows(Some(cb), &mut ctx as *mut SearchCtx as LPARAM);
+        }
+        ctx.titles
+    }
+
     /// Fallback when SMTC has no session: inspects active WASAPI audio sessions + window titles.
     pub fn fallback_active_audio_media() -> MediaNowPlaying {
         init_winrt_mta();
@@ -558,13 +727,18 @@ mod platform {
                     .ok()
                     .and_then(|m| m.GetPeakValue().ok())
                     .unwrap_or(0.0);
-                if peak > 0.0005 && best_pid.map(|(_, p)| peak > p).unwrap_or(true) {
+                if peak > 0.0001 && best_pid.map(|(_, p)| peak > p).unwrap_or(true) {
                     best_pid = Some((pid, peak));
                 }
             }
 
             if let Some((pid, _)) = best_pid {
-                let (proc_name, win_title) = crate::win_shell::find_process_and_title_by_pid(pid);
+                let (proc_name, direct_title) = crate::win_shell::find_process_and_title_by_pid(pid);
+                let win_title = resolve_media_window_title(
+                    &direct_title,
+                    &proc_name,
+                    find_window_titles_by_process_name,
+                );
                 let source_label = friendly_source_name(&proc_name);
                 let (cleaned_title, platform_hint) = clean_browser_media_title(&win_title);
                 let title = if cleaned_title.is_empty() {
@@ -603,15 +777,18 @@ mod platform {
         manager: &GlobalSystemMediaTransportControlsSessionManager,
     ) -> Option<String> {
         let session = pick_session(manager)?;
-        let props = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
+        let props_op = session.TryGetMediaPropertiesAsync().ok()?;
+        let props = await_async!(props_op, 250)?;
         let thumb = props.Thumbnail().ok()?;
-        let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
+        let stream_op = thumb.OpenReadAsync().ok()?;
+        let stream = await_async!(stream_op, 300)?;
         let size = stream.Size().ok()? as u32;
         if size == 0 || size > 4_000_000 {
             return None;
         }
         let reader = DataReader::CreateDataReader(&stream).ok()?;
-        reader.LoadAsync(size).ok()?.join().ok()?;
+        let load_op = reader.LoadAsync(size).ok()?;
+        await_async!(load_op, 300)?;
         let mut buf = vec![0u8; size as usize];
         reader.ReadBytes(&mut buf).ok()?;
         Some(image_data_url(&buf))
@@ -629,7 +806,8 @@ mod platform {
         let ticks = start + (seconds.max(0.0) * 10_000_000.0) as i64;
         let ok = session
             .TryChangePlaybackPositionAsync(ticks)
-            .map(|o| o.join().unwrap_or(false))
+            .ok()
+            .and_then(|o| await_async!(o, 250))
             .unwrap_or(false);
         if ok {
             Ok(())
@@ -644,15 +822,18 @@ mod platform {
                 let ok = match action {
                     "play_pause" => session
                         .TryTogglePlayPauseAsync()
-                        .map(|o| o.join().unwrap_or(false))
+                        .ok()
+                        .and_then(|o| await_async!(o, 250))
                         .unwrap_or(false),
                     "next" => session
                         .TrySkipNextAsync()
-                        .map(|o| o.join().unwrap_or(false))
+                        .ok()
+                        .and_then(|o| await_async!(o, 250))
                         .unwrap_or(false),
                     "prev" => session
                         .TrySkipPreviousAsync()
-                        .map(|o| o.join().unwrap_or(false))
+                        .ok()
+                        .and_then(|o| await_async!(o, 250))
                         .unwrap_or(false),
                     _ => false,
                 };
@@ -827,5 +1008,76 @@ mod tests {
         assert_eq!(friendly_source_name("Spotify.exe"), "Spotify");
         assert_eq!(friendly_source_name("chrome.exe"), "Google Chrome");
         assert_eq!(friendly_source_name("brave.exe"), "Brave");
+    }
+
+    #[test]
+    fn resolves_browser_audio_subprocess_to_media_window_title() {
+        // Simulates Chromium WASAPI audio subprocess (empty direct_title, proc_name = "brave.exe")
+        let resolved = resolve_media_window_title("", "brave.exe", |proc_name| {
+            assert_eq!(proc_name, "brave.exe");
+            vec![
+                "GitHub - Pull Requests - Brave".into(),
+                "Daft Punk - Instant Crush - YouTube - Brave".into(),
+            ]
+        });
+        assert_eq!(resolved, "Daft Punk - Instant Crush - YouTube - Brave");
+        let (title, plat) = clean_browser_media_title(&resolved);
+        assert_eq!(title, "Daft Punk - Instant Crush");
+        assert_eq!(plat, Some("YouTube"));
+
+        // Direct window title (e.g. Spotify/VLC main process) is preserved without re-enumerating
+        let direct = resolve_media_window_title("Gorillaz - DARE", "Spotify.exe", |_| {
+            panic!("should not enumerate when direct_title is present");
+        });
+        assert_eq!(direct, "Gorillaz - DARE");
+    }
+
+    #[test]
+    fn picks_best_browser_window_title_by_media_priority() {
+        let candidates = vec![
+            "Docs - Google Chrome".to_string(),
+            "Stream - Twitch - Google Chrome".to_string(),
+            "Lo-fi Hip Hop - YouTube Music - Google Chrome".to_string(),
+        ];
+        assert_eq!(
+            pick_best_browser_window_title(&candidates).as_deref(),
+            Some("Lo-fi Hip Hop - YouTube Music - Google Chrome")
+        );
+
+        // Falls back to first non-empty window in Z-order if no media keyword matches
+        let generic = vec![
+            "   ".to_string(),
+            "New Tab - Opera".to_string(),
+            "Settings - Opera".to_string(),
+        ];
+        assert_eq!(
+            pick_best_browser_window_title(&generic).as_deref(),
+            Some("New Tab - Opera")
+        );
+        assert_eq!(pick_best_browser_window_title(&[]), None);
+    }
+
+    #[test]
+    fn cleans_browser_media_titles_for_all_supported_browsers() {
+        assert_eq!(
+            clean_browser_media_title("Mix 2026 - YouTube - Google Chrome"),
+            ("Mix 2026".to_string(), Some("YouTube"))
+        );
+        assert_eq!(
+            clean_browser_media_title("Midnight City - YouTube Music - Microsoft Edge"),
+            ("Midnight City".to_string(), Some("YouTube Music"))
+        );
+        assert_eq!(
+            clean_browser_media_title("Chill Beats - YouTube - Opera GX"),
+            ("Chill Beats".to_string(), Some("YouTube"))
+        );
+        assert_eq!(
+            clean_browser_media_title("Ambient Study - YouTube - Vivaldi"),
+            ("Ambient Study".to_string(), Some("YouTube"))
+        );
+        assert_eq!(
+            clean_browser_media_title("SoundCloud Track - Mozilla Firefox"),
+            ("SoundCloud Track".to_string(), None)
+        );
     }
 }

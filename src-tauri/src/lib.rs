@@ -71,18 +71,32 @@ static DOCK_VISIBLE: AtomicBool = AtomicBool::new(true);
 fn position_dock_window(window: &WebviewWindow, logical_w: f64) -> Result<(), String> {
     let logical_h = 62.0_f64;
     let monitor = window
-        .current_monitor()
-        .map_err(|e| e.to_string())?
-        .or_else(|| window.primary_monitor().ok().flatten());
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.current_monitor().ok().flatten());
     if let Some(mon) = monitor {
         let scale = mon.scale_factor();
-        let work = mon.work_area();
-        let w_clamped = logical_w.clamp(380.0, (work.size.width as f64 / scale) - 40.0);
+        let taskbar_replaced = is_taskbar_hidden() || DOCK_VISIBLE.load(Ordering::Relaxed);
+        let (area_x, area_y, area_w, area_h) = if taskbar_replaced {
+            let mp = mon.position();
+            let ms = mon.size();
+            (mp.x, mp.y, ms.width as i32, ms.height as i32)
+        } else {
+            let work = mon.work_area();
+            (
+                work.position.x,
+                work.position.y,
+                work.size.width as i32,
+                work.size.height as i32,
+            )
+        };
+        let w_clamped = logical_w.clamp(380.0, (area_w as f64 / scale) - 40.0);
         let phys_w = (w_clamped * scale).round() as i32;
         let phys_h = (logical_h * scale).round() as i32;
-        let margin = (10.0 * scale).round() as i32;
-        let x = work.position.x + (work.size.width as i32 - phys_w) / 2;
-        let y = work.position.y + work.size.height as i32 - phys_h - margin;
+        let margin = (12.0 * scale).round() as i32;
+        let x = area_x + (area_w - phys_w) / 2;
+        let y = area_y + area_h - phys_h - margin;
         #[cfg(windows)]
         if let Ok(hwnd) = window.hwnd() {
             if set_topmost_rect_no_activate(hwnd.0 as isize, x, y, phys_w, phys_h) {
@@ -97,12 +111,18 @@ fn position_dock_window(window: &WebviewWindow, logical_w: f64) -> Result<(), St
 
 #[tauri::command]
 fn set_dock_mode(enabled: bool, width: Option<f64>, app: AppHandle) -> Result<(), String> {
-    DOCK_VISIBLE.store(enabled, Ordering::SeqCst);
-    if let Some(dock) = app.get_webview_window("dock") {
-        if enabled {
-            let _ = position_dock_window(&dock, width.unwrap_or(640.0));
+    let was_enabled = DOCK_VISIBLE.swap(enabled, Ordering::SeqCst);
+    if enabled {
+        if !was_enabled || width.is_none() {
+            hide_taskbar();
+        }
+        if let Some(dock) = app.get_webview_window("dock") {
+            let _ = position_dock_window(&dock, width.unwrap_or(680.0));
             let _ = dock.show();
-        } else {
+        }
+    } else {
+        restore_taskbar();
+        if let Some(dock) = app.get_webview_window("dock") {
             let _ = dock.hide();
         }
     }
@@ -167,15 +187,18 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
         let work_cy = work.position.y + (work.size.height as i32 - phys_h) / 2;
         let (x, y) = match edge_id {
             1 => {
-                let dock_reserve = if DOCK_VISIBLE.load(Ordering::Relaxed) {
-                    (80.0 * scale).round() as i32
+                let dock_active = DOCK_VISIBLE.load(Ordering::Relaxed);
+                let dock_reserve = if dock_active {
+                    (82.0 * scale).round() as i32
                 } else {
                     0
                 };
-                (
-                    work_cx,
-                    work.position.y + work.size.height as i32 - phys_h - dock_reserve,
-                )
+                let bottom_y = if dock_active || is_taskbar_hidden() {
+                    mon_pos.y + mon_size.height as i32
+                } else {
+                    work.position.y + work.size.height as i32
+                };
+                (work_cx, bottom_y - phys_h - dock_reserve)
             }
             2 => (work.position.x, work_cy),
             3 => (work.position.x + work.size.width as i32 - phys_w, work_cy),
@@ -381,6 +404,10 @@ fn set_profile_power_mode(profile: String, state: State<'_, AppRuntimeState>, ap
 
 #[tauri::command]
 fn restore_windows_shell(app: AppHandle) -> Result<(), String> {
+    DOCK_VISIBLE.store(false, Ordering::SeqCst);
+    if let Some(dock) = app.get_webview_window("dock") {
+        let _ = dock.hide();
+    }
     restore_taskbar();
     let _ = set_fast_boot(false);
     app.exit(0);
@@ -705,7 +732,10 @@ pub fn run() {
                 let _ = position_island_window(&win, "compact", "top");
             }
             if let Some(dock) = app.get_webview_window("dock") {
-                let _ = position_dock_window(&dock, 640.0);
+                if DOCK_VISIBLE.load(Ordering::SeqCst) {
+                    hide_taskbar();
+                }
+                let _ = position_dock_window(&dock, 680.0);
             }
 
             let _ = app.global_shortcut().register("Alt+Space");

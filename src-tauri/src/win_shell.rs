@@ -104,12 +104,12 @@ mod platform {
         SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow,
-        GetIconInfo, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
-        SetForegroundWindow, SetWindowPos, ShowWindow, GWL_STYLE, HWND_BROADCAST, HWND_TOPMOST,
-        ICONINFO, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
-        SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_SETTINGCHANGE, WS_CAPTION,
+        DestroyIcon, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos,
+        GetForegroundWindow, GetIconInfo, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+        SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_STYLE,
+        HWND_BROADCAST, HWND_TOPMOST, ICONINFO, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_SETTINGCHANGE, WS_CAPTION,
     };
     use winreg::enums::*;
     use winreg::RegKey;
@@ -177,9 +177,20 @@ mod platform {
                 TASKBAR_HIDDEN_BY_US.store(true, Ordering::SeqCst);
             }
             let secondary_class = to_wide("Shell_SecondaryTrayWnd");
-            let sec_hwnd = FindWindowW(secondary_class.as_ptr(), std::ptr::null());
-            if !sec_hwnd.is_null() {
+            let mut sec_hwnd = FindWindowExW(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                secondary_class.as_ptr(),
+                std::ptr::null(),
+            );
+            while !sec_hwnd.is_null() {
                 ShowWindow(sec_hwnd, SW_HIDE);
+                sec_hwnd = FindWindowExW(
+                    std::ptr::null_mut(),
+                    sec_hwnd,
+                    secondary_class.as_ptr(),
+                    std::ptr::null(),
+                );
             }
             TASKBAR_HIDDEN_BY_US.load(Ordering::SeqCst)
         }
@@ -193,9 +204,20 @@ mod platform {
                 ShowWindow(hwnd, SW_SHOW);
             }
             let secondary_class = to_wide("Shell_SecondaryTrayWnd");
-            let sec_hwnd = FindWindowW(secondary_class.as_ptr(), std::ptr::null());
-            if !sec_hwnd.is_null() {
+            let mut sec_hwnd = FindWindowExW(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                secondary_class.as_ptr(),
+                std::ptr::null(),
+            );
+            while !sec_hwnd.is_null() {
                 ShowWindow(sec_hwnd, SW_SHOW);
+                sec_hwnd = FindWindowExW(
+                    std::ptr::null_mut(),
+                    sec_hwnd,
+                    secondary_class.as_ptr(),
+                    std::ptr::null(),
+                );
             }
             TASKBAR_HIDDEN_BY_US.store(false, Ordering::SeqCst);
             true
