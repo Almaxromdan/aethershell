@@ -22,6 +22,14 @@ pub struct ProcessSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamPurgeReport {
+    pub before_used_gb: f64,
+    pub after_used_gb: f64,
+    pub freed_mb: f64,
+    pub trimmed_processes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemSnapshot {
     pub cpu_percent: f32,
     pub ram_used_gb: f64,
@@ -171,6 +179,76 @@ pub fn capture_system_snapshot(state: &MonitorState, light_mode: bool) -> System
         health_level: health_level.into(),
         disks,
         top_processes,
+    }
+}
+
+/// Safely trims unused standby working-set pages across accessible user processes.
+pub fn purge_ram_memory(state: &MonitorState) -> RamPurgeReport {
+    let before_bytes = {
+        let mut sys = state.system.lock().expect("monitor mutex poisoned");
+        sys.refresh_memory();
+        sys.used_memory()
+    };
+
+    #[cfg(windows)]
+    let trimmed_processes = {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+        };
+
+        let pids: Vec<u32> = {
+            let mut sys = state.system.lock().expect("monitor mutex poisoned");
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
+            sys.processes().keys().map(|p| p.as_u32()).collect()
+        };
+
+        let mut count = 0usize;
+        unsafe {
+            let _ = EmptyWorkingSet(GetCurrentProcess());
+            for pid in pids {
+                if pid <= 4 {
+                    continue;
+                }
+                let handle = OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
+                    0,
+                    pid,
+                );
+                if !handle.is_null() {
+                    if EmptyWorkingSet(handle) != 0 {
+                        count += 1;
+                    }
+                    CloseHandle(handle);
+                }
+            }
+        }
+        count
+    };
+
+    #[cfg(not(windows))]
+    let trimmed_processes = 0usize;
+
+    let after_bytes = {
+        let mut sys = state.system.lock().expect("monitor mutex poisoned");
+        sys.refresh_memory();
+        sys.used_memory()
+    };
+
+    let before_used_gb = (before_bytes as f64 / 1_073_741_824.0 * 100.0).round() / 100.0;
+    let after_used_gb = (after_bytes as f64 / 1_073_741_824.0 * 100.0).round() / 100.0;
+    let freed_mb = if before_bytes > after_bytes {
+        ((before_bytes - after_bytes) as f64 / 1_048_576.0 * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    RamPurgeReport {
+        before_used_gb,
+        after_used_gb,
+        freed_mb,
+        trimmed_processes,
     }
 }
 

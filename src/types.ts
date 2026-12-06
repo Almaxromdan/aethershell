@@ -6,7 +6,25 @@ export type ModuleId =
   | "monitor"
   | "converter"
   | "files"
-  | "ergonomics";
+  | "ergonomics"
+  | "settings";
+
+export type ThemeMode = "dark" | "light";
+
+export interface AppSettings {
+  theme: ThemeMode;
+  glassOpacity: number;
+  autoPurgeRam: boolean;
+  tabOrder: IslandTab[];
+  hiddenTabs: IslandTab[];
+}
+
+export interface RamPurgeReport {
+  before_used_gb: number;
+  after_used_gb: number;
+  freed_mb: number;
+  trimmed_processes: number;
+}
 
 export interface ShellIntegrationStatus {
   taskbar_hidden: boolean;

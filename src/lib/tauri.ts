@@ -11,12 +11,19 @@ import type {
   IslandMode,
   LauncherResult,
   OrganizePlan,
+  RamPurgeReport,
   RenamePreviewItem,
   ShellIntegrationStatus,
   SystemSnapshot,
   WindowGeometry,
   WindowLayoutSnapshot,
 } from "../types";
+
+export const getWindowRole = (): "main" | "spotlight" => {
+  if (typeof window === "undefined") return "main";
+  const params = new URLSearchParams(window.location.search);
+  return params.get("window") === "spotlight" ? "spotlight" : "main";
+};
 
 export const isTauriEnv = (): boolean =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -57,6 +64,12 @@ export async function pickDirectory(): Promise<string | null> {
 export const api = {
   setIslandGeometry: (mode: IslandMode) =>
     safeInvoke<void>("set_island_geometry", { mode }),
+  openSpotlightModule: (module: string, droppedFiles?: string[]) =>
+    safeInvoke<void>("open_spotlight_module", { module, droppedFiles }),
+  closeSpotlight: () => safeInvoke<void>("close_spotlight"),
+  syncShellEvent: (eventName: string, payload: unknown) =>
+    safeInvoke<void>("sync_shell_event", { eventName, payload }),
+  purgeRam: () => safeInvoke<RamPurgeReport>("purge_ram"),
   getIslandLive: () => safeInvoke<IslandLiveState>("get_island_live"),
   controlMedia: (action: "play_pause" | "next" | "prev") =>
     safeInvoke<void>("control_media", { action }),

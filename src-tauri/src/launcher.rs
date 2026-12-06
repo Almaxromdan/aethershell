@@ -342,6 +342,50 @@ fn unit_factor(unit: &str) -> Option<(&'static str, f64)> {
     }
 }
 
+pub fn parse_hex_color(raw: &str) -> Option<(u8, u8, u8, String)> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#')?;
+    if hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        let normalized = format!("#{}", hex.to_uppercase());
+        return Some((r, g, b, normalized));
+    }
+    if hex.len() == 3 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
+        let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
+        let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
+        let normalized = format!("#{:02X}{:02X}{:02X}", r, g, b);
+        return Some((r, g, b, normalized));
+    }
+    None
+}
+
+pub fn parse_timer_command(raw: &str) -> Option<(u64, String)> {
+    let lower = raw.trim().to_lowercase();
+    let rest = lower
+        .strip_prefix("timer ")
+        .or_else(|| lower.strip_prefix("temporizador "))?;
+    let token = rest.trim();
+    if let Some(m) = token.strip_suffix('m') {
+        let mins: u64 = m.trim().parse().ok()?;
+        if mins > 0 {
+            return Some((mins * 60, format!("{mins} min")));
+        }
+    } else if let Some(s) = token.strip_suffix('s') {
+        let secs: u64 = s.trim().parse().ok()?;
+        if secs > 0 {
+            return Some((secs, format!("{secs} seg")));
+        }
+    } else if let Ok(mins) = token.parse::<u64>() {
+        if mins > 0 {
+            return Some((mins * 60, format!("{mins} min")));
+        }
+    }
+    None
+}
+
 pub fn query_launcher(query: &str) -> Vec<LauncherResult> {
     let trimmed = query.trim();
     let mut results = Vec::new();
@@ -374,7 +418,76 @@ pub fn query_launcher(query: &str) -> Vec<LauncherResult> {
         return results;
     }
 
-    // 2. Unit conversion
+    // 2. Color inspector (#HEX -> RGB)
+    if let Some((r, g, b, hex_norm)) = parse_hex_color(trimmed) {
+        let rgb_str = format!("rgb({r}, {g}, {b})");
+        results.push(LauncherResult {
+            id: "color-rgb".into(),
+            kind: "calc".into(),
+            title: format!("{hex_norm}  →  {rgb_str}"),
+            subtitle: "Conversor de color · Clic o Enter para copiar RGB".into(),
+            payload: format!("color:{hex_norm}"),
+            copy_value: Some(rgb_str),
+        });
+    }
+
+    // 3. Instant Timer (timer 5m / timer 90s)
+    if let Some((secs, label)) = parse_timer_command(trimmed) {
+        results.push(LauncherResult {
+            id: "timer-start".into(),
+            kind: "action".into(),
+            title: format!("Iniciar temporizador de {label}"),
+            subtitle: "Cuenta regresiva en vivo dentro de la Isla Dinámica".into(),
+            payload: format!("timer:{secs}"),
+            copy_value: None,
+        });
+    }
+
+    // 4. Quick Note (nota ...)
+    if let Some(note_text) = trimmed.strip_prefix("nota ").or_else(|| trimmed.strip_prefix("note ")) {
+        let clean = note_text.trim();
+        if !clean.is_empty() {
+            results.push(LauncherResult {
+                id: "quick-note".into(),
+                kind: "action".into(),
+                title: format!("Guardar nota rápida: {clean}"),
+                subtitle: "Fija la nota al instante en tu Portapapeles Visual".into(),
+                payload: format!("note:{clean}"),
+                copy_value: None,
+            });
+        }
+    }
+
+    // 5. Web Search shortcuts (? query, yt query, gh query)
+    if let Some(q) = trimmed.strip_prefix("? ") {
+        let q = q.trim();
+        if !q.is_empty() {
+            let encoded = q.replace(' ', "+");
+            results.push(LauncherResult {
+                id: "web-google".into(),
+                kind: "action".into(),
+                title: format!("Buscar en Google: {q}"),
+                subtitle: "Abrir búsqueda en tu navegador".into(),
+                payload: format!("url:https://www.google.com/search?q={encoded}"),
+                copy_value: None,
+            });
+        }
+    } else if let Some(q) = trimmed.strip_prefix("yt ") {
+        let q = q.trim();
+        if !q.is_empty() {
+            let encoded = q.replace(' ', "+");
+            results.push(LauncherResult {
+                id: "web-yt".into(),
+                kind: "action".into(),
+                title: format!("Buscar en YouTube: {q}"),
+                subtitle: "Abrir resultados en YouTube".into(),
+                payload: format!("url:https://www.youtube.com/results?search_query={encoded}"),
+                copy_value: None,
+            });
+        }
+    }
+
+    // 6. Unit conversion
     if let Some((answer, desc)) = convert_units(trimmed) {
         results.push(LauncherResult {
             id: "unit-res".into(),
@@ -386,7 +499,7 @@ pub fn query_launcher(query: &str) -> Vec<LauncherResult> {
         });
     }
 
-    // 3. Direct shell command prefix (> ...)
+    // 7. Direct shell command prefix (> ...)
     if let Some(cmd) = trimmed.strip_prefix('>') {
         let cmd_trim = cmd.trim();
         if !cmd_trim.is_empty() {
@@ -401,8 +514,29 @@ pub fn query_launcher(query: &str) -> Vec<LauncherResult> {
         }
     }
 
-    // 4. Built-in AetherShell actions & Windows apps
+    // 8. Built-in AetherShell actions & Windows apps
     let catalog = vec![
+        (
+            "sys:purge_ram",
+            "action",
+            "Depurar RAM ahora (Liberar memoria inactiva)",
+            "Recorta working sets de procesos en segundo plano sin cerrar apps",
+            "system:purge_ram",
+        ),
+        (
+            "sys:theme",
+            "action",
+            "Cambiar tema (Negro Translúcido ↔ Claro Cristal)",
+            "Alterna la apariencia de la Isla Dinámica y el Spotlight",
+            "system:toggle_theme",
+        ),
+        (
+            "mod:settings",
+            "action",
+            "Configuración de AetherShell",
+            "Tema claro/oscuro, transparencia, pestañas intercambiables y RAM",
+            "module:settings",
+        ),
         (
             "mod:clipboard",
             "action",
@@ -495,6 +629,13 @@ pub fn query_launcher(query: &str) -> Vec<LauncherResult> {
             "launch:taskmgr",
         ),
         (
+            "app:lock",
+            "action",
+            "Bloquear Pantalla de Windows",
+            "Bloquea la sesión actual inmediatamente",
+            "launch:lock",
+        ),
+        (
             "sys:restore",
             "action",
             "Restaurar Win11 (Modo Seguro)",
@@ -558,5 +699,11 @@ mod tests {
 
         let mods = query_launcher("portapapeles");
         assert!(mods.iter().any(|r| r.payload == "module:clipboard"));
+
+        let color = query_launcher("#22d3ee");
+        assert_eq!(color[0].copy_value.as_deref(), Some("rgb(34, 211, 238)"));
+
+        let timer = query_launcher("timer 5m");
+        assert_eq!(timer[0].payload, "timer:300");
     }
 }

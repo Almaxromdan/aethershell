@@ -20,7 +20,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use sys_monitor::{capture_system_snapshot, MonitorState, SystemSnapshot};
+use sys_monitor::{
+    capture_system_snapshot, purge_ram_memory, MonitorState, RamPurgeReport, SystemSnapshot,
+};
 use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, Size, State,
     WebviewWindow,
@@ -39,16 +41,24 @@ struct AppRuntimeState {
     layouts_file: PathBuf,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct SpotlightOpenPayload {
+    module: String,
+    dropped_files: Vec<String>,
+}
+
 #[tauri::command]
-fn set_island_geometry(mode: String, window: WebviewWindow) -> Result<(), String> {
-    position_island_window(&window, &mode)
+fn set_island_geometry(mode: String, app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        position_island_window(&win, &mode)?;
+    }
+    Ok(())
 }
 
 fn position_island_window(window: &WebviewWindow, mode: &str) -> Result<(), String> {
     let (logical_w, logical_h, top_offset_logical) = match mode {
-        "expanded" => (560.0_f64, 248.0_f64, 8.0_f64),
-        "drawer" => (880.0_f64, 620.0_f64, 18.0_f64),
-        _ => (340.0_f64, 48.0_f64, 8.0_f64),
+        "expanded" => (560.0_f64, 248.0_f64, 0.0_f64),
+        _ => (320.0_f64, 40.0_f64, 0.0_f64),
     };
 
     let monitor = window
@@ -73,6 +83,54 @@ fn position_island_window(window: &WebviewWindow, mode: &str) -> Result<(), Stri
     }
 
     Ok(())
+}
+
+#[tauri::command]
+fn open_spotlight_module(
+    module: String,
+    dropped_files: Option<Vec<String>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("spotlight") {
+        let (w, h) = if module == "launcher" {
+            (680.0_f64, 460.0_f64)
+        } else if module == "restore" || module == "ergo_break" {
+            (500.0_f64, 300.0_f64)
+        } else {
+            (880.0_f64, 600.0_f64)
+        };
+        let _ = win.set_size(Size::Logical(LogicalSize::new(w, h)));
+        let _ = win.center();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = app.emit_to(
+            "spotlight",
+            "aether://open-spotlight",
+            SpotlightOpenPayload {
+                module,
+                dropped_files: dropped_files.unwrap_or_default(),
+            },
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn close_spotlight(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("spotlight") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn sync_shell_event(event_name: String, payload: serde_json::Value, app: AppHandle) {
+    let _ = app.emit(&event_name, payload);
+}
+
+#[tauri::command]
+fn purge_ram(monitor: State<'_, MonitorState>) -> RamPurgeReport {
+    purge_ram_memory(&monitor)
 }
 
 #[tauri::command]
@@ -348,12 +406,25 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = position_island_window(&win, "drawer");
-                            let _ = win.show();
-                            let _ = win.set_focus();
+                        if let Some(win) = app.get_webview_window("spotlight") {
+                            let is_vis = win.is_visible().unwrap_or(false);
+                            if is_vis {
+                                let _ = win.hide();
+                            } else {
+                                let _ = win.set_size(Size::Logical(LogicalSize::new(680.0, 460.0)));
+                                let _ = win.center();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                                let _ = app.emit_to(
+                                    "spotlight",
+                                    "aether://open-spotlight",
+                                    SpotlightOpenPayload {
+                                        module: "launcher".into(),
+                                        dropped_files: Vec::new(),
+                                    },
+                                );
+                            }
                         }
-                        let _ = app.emit("aether://toggle-launcher", ());
                     }
                 })
                 .build(),
@@ -406,6 +477,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             set_island_geometry,
+            open_spotlight_module,
+            close_spotlight,
+            sync_shell_event,
+            purge_ram,
             get_island_live,
             control_media,
             get_shell_status,

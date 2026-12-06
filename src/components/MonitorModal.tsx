@@ -1,6 +1,7 @@
-import React from "react";
+import React, { useState } from "react";
 import { Activity, Cpu, HardDrive, MemoryStick, X } from "lucide-react";
-import type { ProfileId, ProfileMeta, SystemSnapshot } from "../types";
+import { api, isTauriEnv } from "../lib/tauri";
+import type { ProfileId, ProfileMeta, RamPurgeReport, SystemSnapshot } from "../types";
 
 interface MonitorModalProps {
   snapshot: SystemSnapshot;
@@ -17,21 +18,45 @@ const MonitorModal: React.FC<MonitorModalProps> = ({
   onSelectProfile,
   onClose,
 }) => {
+  const [purgeResult, setPurgeResult] = useState<RamPurgeReport | null>(null);
+  const [purging, setPurging] = useState(false);
+
+  const handlePurge = async () => {
+    if (!isTauriEnv()) return;
+    setPurging(true);
+    try {
+      setPurgeResult(await api.purgeRam());
+    } finally {
+      setPurging(false);
+    }
+  };
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <Activity size={18} color="#22d3ee" />
-            <strong style={{ fontSize: 15 }}>Monitor Simplificado y Perfiles</strong>
+            <strong style={{ fontSize: 15 }}>Monitor Simplificado y Depuración RAM</strong>
             <span className="pill pill-cyan">{snapshot.health_label}</span>
           </div>
-          <button className="btn-ghost" onClick={onClose}>
-            <X size={15} />
-          </button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="btn-primary" disabled={purging} onClick={handlePurge}>
+              <MemoryStick size={14} /> {purging ? "Depurando..." : "Depurar RAM"}
+            </button>
+            <button className="btn-ghost" onClick={onClose}>
+              <X size={15} />
+            </button>
+          </div>
         </div>
 
         <div className="modal-body">
+          {purgeResult && (
+            <div className="pill pill-cyan" style={{ borderRadius: 12, padding: "10px 14px" }}>
+              Memoria optimizada: {purgeResult.freed_mb} MB liberados ({purgeResult.before_used_gb} GB →{" "}
+              {purgeResult.after_used_gb} GB · {purgeResult.trimmed_processes} procesos)
+            </div>
+          )}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
             <div className="list-card" style={{ flexDirection: "column", alignItems: "stretch" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>

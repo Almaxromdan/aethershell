@@ -322,6 +322,7 @@ mod platform {
             "settings" => ("cmd.exe", vec!["/c", "start", "", "ms-settings:"]),
             "taskmgr" => ("taskmgr.exe", vec![]),
             "browser" => ("cmd.exe", vec!["/c", "start", "", "https://"]),
+            "lock" => ("rundll32.exe", vec!["user32.dll,LockWorkStation"]),
             _ => {
                 // Allow launching a known URL or shell command safely via cmd /c start
                 if target.starts_with("http://") || target.starts_with("https://") {

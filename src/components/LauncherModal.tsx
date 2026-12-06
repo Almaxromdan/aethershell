@@ -1,5 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Calculator, Command, ArrowRightLeft, Search, Terminal, X } from "lucide-react";
+import {
+  ArrowRightLeft,
+  Calculator,
+  Command,
+  Palette,
+  Search,
+  Terminal,
+  X,
+} from "lucide-react";
 import { api, isTauriEnv } from "../lib/tauri";
 import type { LauncherResult, ModuleId, ProfileId } from "../types";
 
@@ -7,13 +15,26 @@ interface LauncherModalProps {
   onClose: () => void;
   onOpenModule: (mod: ModuleId) => void;
   onSelectProfile: (profile: ProfileId) => void;
+  onToggleTheme: () => void;
   onRequestRestoreWin11: () => void;
 }
+
+const HINTS = [
+  "= sqrt(144)*5",
+  "#22d3ee",
+  "timer 5m",
+  "10 km a mi",
+  "? tauri v2",
+  "nota revisar correo",
+  "ram",
+  "> ipconfig",
+];
 
 const LauncherModal: React.FC<LauncherModalProps> = ({
   onClose,
   onOpenModule,
   onSelectProfile,
+  onToggleTheme,
   onRequestRestoreWin11,
 }) => {
   const [query, setQuery] = useState("");
@@ -29,25 +50,7 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
   useEffect(() => {
     let cancelled = false;
     const run = async () => {
-      if (!isTauriEnv()) {
-        setResults([
-          {
-            id: "demo-1",
-            kind: "action",
-            title: "Portapapeles Visual",
-            subtitle: "Historial con categorías y copiado sin formato",
-            payload: "module:clipboard",
-          },
-          {
-            id: "demo-2",
-            kind: "action",
-            title: "Convertidor Universal Offline",
-            subtitle: "Word a PDF, MP4 a MP3/WAV, PNG/JPG/WebP, MD a HTML",
-            payload: "module:converter",
-          },
-        ]);
-        return;
-      }
+      if (!isTauriEnv()) return;
       try {
         const list = await api.searchLauncher(query);
         if (!cancelled) {
@@ -65,6 +68,52 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
   }, [query]);
 
   const executeItem = async (item: LauncherResult) => {
+    if (item.payload.startsWith("timer:")) {
+      const secs = parseInt(item.payload.replace("timer:", ""), 10);
+      if (isTauriEnv() && secs > 0) {
+        await api.syncShellEvent("aether://start-timer", secs);
+      }
+      onClose();
+      return;
+    }
+
+    if (item.payload.startsWith("note:")) {
+      const text = item.payload.replace("note:", "");
+      if (isTauriEnv()) {
+        await api.copyPlainText(text);
+        const list = await api.getClipboardHistory();
+        if (list[0]) {
+          await api.toggleClipboardPin(list[0].id);
+        }
+      }
+      setCmdOutput(`Nota rápida fijada en tu Portapapeles Visual: "${text}"`);
+      return;
+    }
+
+    if (item.payload.startsWith("url:")) {
+      const url = item.payload.replace("url:", "");
+      if (isTauriEnv()) {
+        await api.launchAppTarget(url);
+      }
+      onClose();
+      return;
+    }
+
+    if (item.payload === "system:purge_ram") {
+      if (isTauriEnv()) {
+        const rep = await api.purgeRam();
+        setCmdOutput(
+          `RAM depurada: ${rep.freed_mb} MB liberados (${rep.before_used_gb} GB → ${rep.after_used_gb} GB · ${rep.trimmed_processes} procesos optimizados)`
+        );
+      }
+      return;
+    }
+
+    if (item.payload === "system:toggle_theme") {
+      onToggleTheme();
+      return;
+    }
+
     if (item.copy_value) {
       if (isTauriEnv()) {
         await api.copyPlainText(item.copy_value);
@@ -77,7 +126,6 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
 
     if (item.payload.startsWith("module:")) {
       const mod = item.payload.replace("module:", "") as ModuleId;
-      onClose();
       onOpenModule(mod);
       return;
     }
@@ -90,7 +138,6 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
     }
 
     if (item.payload === "system:restore") {
-      onClose();
       onRequestRestoreWin11();
       return;
     }
@@ -132,8 +179,12 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
     }
   };
 
-  const renderIcon = (kind: LauncherResult["kind"]) => {
-    switch (kind) {
+  const renderIcon = (item: LauncherResult) => {
+    if (item.payload.startsWith("color:")) {
+      const hex = item.payload.replace("color:", "");
+      return <span className="swatch" style={{ background: hex, width: 18, height: 18 }} />;
+    }
+    switch (item.kind) {
       case "calc":
         return <Calculator size={17} color="#22d3ee" />;
       case "unit":
@@ -141,14 +192,18 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
       case "command":
         return <Terminal size={17} color="#38bdf8" />;
       default:
-        return <Command size={17} color="#22d3ee" />;
+        return item.id.includes("color") ? (
+          <Palette size={17} color="#22d3ee" />
+        ) : (
+          <Command size={17} color="#22d3ee" />
+        );
     }
   };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
-        className="modal-panel launcher-panel"
+        className="modal-panel launcher-panel spotlight-glass"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >
@@ -159,7 +214,7 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
               ref={inputRef}
               className="aether-input"
               style={{ border: "none", background: "transparent", padding: "4px 0", fontSize: 15 }}
-              placeholder="Buscar acciones, '= 24*12', '10 km a mi', o '> ipconfig'..."
+              placeholder="Buscar apps, '= cálculo', '#HEX', 'timer 5m', '? web', 'nota ...', 'ram'..."
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -173,6 +228,21 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
         </div>
 
         <div className="modal-body" style={{ gap: 8 }}>
+          {!query.trim() && (
+            <div className="tabs-row" style={{ marginBottom: 4 }}>
+              {HINTS.map((h) => (
+                <button
+                  key={h}
+                  className="tab-chip mono"
+                  style={{ fontSize: 11 }}
+                  onClick={() => setQuery(h)}
+                >
+                  {h}
+                </button>
+              ))}
+            </div>
+          )}
+
           {cmdOutput && (
             <pre
               className="mono"
@@ -180,11 +250,11 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
                 margin: 0,
                 padding: 12,
                 borderRadius: 12,
-                background: "rgba(6, 12, 20, 0.9)",
+                background: "rgba(0, 0, 0, 0.45)",
                 border: "1px solid rgba(34, 211, 238, 0.25)",
-                color: "#67e8f9",
+                color: "var(--accent-cyan)",
                 fontSize: 12,
-                maxHeight: 160,
+                maxHeight: 150,
                 overflow: "auto",
                 whiteSpace: "pre-wrap",
               }}
@@ -203,31 +273,25 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
                 textAlign: "left",
                 cursor: "pointer",
                 borderColor:
-                  idx === activeIndex ? "rgba(34, 211, 238, 0.55)" : "rgba(56, 224, 240, 0.11)",
+                  idx === activeIndex ? "rgba(34, 211, 238, 0.55)" : "var(--border-subtle)",
                 background:
-                  idx === activeIndex ? "rgba(20, 184, 166, 0.14)" : "rgba(14, 21, 32, 0.65)",
+                  idx === activeIndex ? "rgba(34, 211, 238, 0.12)" : "var(--bg-elevated)",
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                {renderIcon(item.kind)}
+                {renderIcon(item)}
                 <div>
-                  <div style={{ fontSize: 13.5, fontWeight: 600, color: "#eef6fb" }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--text-primary)" }}>
                     {item.title}
                   </div>
                   <div className="muted">{item.subtitle}</div>
                 </div>
               </div>
               <span className="pill" style={{ fontSize: 11 }}>
-                {item.copy_value ? "Copiar" : "Abrir"}
+                {item.copy_value ? "Copiar" : "Ejecutar"}
               </span>
             </button>
           ))}
-
-          {results.length === 0 && (
-            <div className="muted" style={{ textAlign: "center", padding: "20px 0" }}>
-              Sin coincidencias. Prueba con `= sqrt(144)`, `30 c a f` o `&gt; whoami`.
-            </div>
-          )}
         </div>
       </div>
     </div>
