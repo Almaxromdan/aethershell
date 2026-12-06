@@ -63,7 +63,7 @@ const ErgonomicsModal: React.FC<ErgonomicsModalProps> = ({
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <Eye size={18} color="#22d3ee" />
+            <Eye size={18} />
             <strong style={{ fontSize: 15 }}>Ergonomía 20-20-20 y Layouts de Ventanas</strong>
           </div>
           <button className="btn-ghost" onClick={onClose}>

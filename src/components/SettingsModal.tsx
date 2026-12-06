@@ -12,7 +12,20 @@ import {
   X,
 } from "lucide-react";
 import { api, isTauriEnv } from "../lib/tauri";
-import type { AppSettings, IslandTab, RamPurgeReport, ShellIntegrationStatus } from "../types";
+import type {
+  AppSettings,
+  IslandEdge,
+  IslandTab,
+  RamPurgeReport,
+  ShellIntegrationStatus,
+} from "../types";
+
+const EDGE_OPTIONS: Array<{ id: IslandEdge; label: string; hint: string }> = [
+  { id: "top", label: "Arriba", hint: "Notch superior (estilo iPhone)" },
+  { id: "bottom", label: "Abajo", hint: "Pegada al borde inferior" },
+  { id: "left", label: "Izquierda", hint: "Píldora vertical lateral" },
+  { id: "right", label: "Derecha", hint: "Píldora vertical lateral" },
+];
 
 interface SettingsModalProps {
   settings: AppSettings;
@@ -78,7 +91,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <Settings size={18} color="#22d3ee" />
+            <Settings size={18} />
             <strong style={{ fontSize: 15 }}>Configuración de AetherShell</strong>
           </div>
           <button className="btn-ghost" onClick={onClose}>
@@ -99,7 +112,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 <div className="profile-tile-name">
                   <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                    <Moon size={14} color="#22d3ee" /> Negro Translúcido
+                    <Moon size={14} /> Negro Translúcido
                   </span>
                 </div>
                 <div className="profile-tile-sub">Vidrio negro puro de alto contraste</div>
@@ -111,7 +124,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
               >
                 <div className="profile-tile-name">
                   <span style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                    <Sun size={14} color="#0ea5e9" /> Claro Cristal
+                    <Sun size={14} /> Claro Cristal
                   </span>
                 </div>
                 <div className="profile-tile-sub">Vidrio esmerilado claro y luminoso</div>
@@ -134,8 +147,27 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(e) =>
                   onUpdateSettings({ ...settings, glassOpacity: parseFloat(e.target.value) })
                 }
-                style={{ width: 170, accentColor: "#22d3ee" }}
+                style={{ width: 170, accentColor: "var(--accent)" }}
               />
+            </div>
+          </div>
+
+          {/* Island screen edge */}
+          <div>
+            <div className="widget-title" style={{ marginBottom: 8 }}>
+              Posición de la Isla en la pantalla
+            </div>
+            <div className="profile-grid">
+              {EDGE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  className={`profile-tile ${settings.edge === opt.id ? "active" : ""}`}
+                  onClick={() => onUpdateSettings({ ...settings, edge: opt.id })}
+                >
+                  <div className="profile-tile-name">{opt.label}</div>
+                  <div className="profile-tile-sub">{opt.hint}</div>
+                </button>
+              ))}
             </div>
           </div>
 
@@ -177,7 +209,7 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                         onClick={() => toggleTabVisibility(tab)}
                         title={visible ? "Ocultar pestaña" : "Mostrar pestaña"}
                       >
-                        {visible ? <Eye size={13} color="#22d3ee" /> : <EyeOff size={13} />}
+                        {visible ? <Eye size={13} /> : <EyeOff size={13} />}
                       </button>
                     </div>
                   </div>

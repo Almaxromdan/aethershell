@@ -50,7 +50,7 @@ const ClipboardModal: React.FC<ClipboardModalProps> = ({
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <Clipboard size={18} color="#22d3ee" />
+            <Clipboard size={18} />
             <strong style={{ fontSize: 15 }}>Portapapeles Visual</strong>
             <span className="pill">{entries.length} elementos</span>
           </div>
@@ -98,7 +98,7 @@ const ClipboardModal: React.FC<ClipboardModalProps> = ({
                       className={item.category === "code" ? "mono" : ""}
                       style={{
                         fontSize: 13,
-                        color: "#eef6fb",
+                        color: "var(--text-primary)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -135,12 +135,12 @@ const ClipboardModal: React.FC<ClipboardModalProps> = ({
                     className="btn-ghost"
                     style={{
                       padding: "6px 9px",
-                      borderColor: item.pinned ? "rgba(34,211,238,0.5)" : undefined,
+                      borderColor: item.pinned ? "var(--border-active)" : undefined,
                     }}
                     onClick={() => onTogglePin(item.id)}
                     title="Fijar / Desfijar"
                   >
-                    <Pin size={13} color={item.pinned ? "#22d3ee" : undefined} />
+                    <Pin size={13} fill={item.pinned ? "currentColor" : "none"} />
                   </button>
                   <button
                     className="btn-ghost"

@@ -13,6 +13,7 @@ export type ThemeMode = "dark" | "light";
 
 export interface AppSettings {
   theme: ThemeMode;
+  edge: IslandEdge;
   glassOpacity: number;
   autoPurgeRam: boolean;
   tabOrder: IslandTab[];
@@ -170,12 +171,32 @@ export type IslandMode = "compact" | "expanded" | "drawer";
 
 export type IslandTab = "media" | "dropzone" | "system" | "calendar" | "apps";
 
+export type IslandEdge = "top" | "bottom" | "left" | "right";
+
+export interface Reminder {
+  id: string;
+  date: string;
+  time: string;
+  title: string;
+  done: boolean;
+  notified: boolean;
+}
+
+export interface BluetoothBattery {
+  name: string;
+  percent: number;
+}
+
 export interface MediaNowPlaying {
   has_session: boolean;
   is_playing: boolean;
   title: string;
   artist: string;
   source_app: string;
+  source_label: string;
+  position_sec: number;
+  duration_sec: number;
+  can_seek: boolean;
 }
 
 export interface PowerBatteryInfo {

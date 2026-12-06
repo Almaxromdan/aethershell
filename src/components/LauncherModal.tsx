@@ -21,7 +21,7 @@ interface LauncherModalProps {
 
 const HINTS = [
   "= sqrt(144)*5",
-  "#22d3ee",
+  "var(--accent)",
   "timer 5m",
   "10 km a mi",
   "? tauri v2",
@@ -186,16 +186,16 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
     }
     switch (item.kind) {
       case "calc":
-        return <Calculator size={17} color="#22d3ee" />;
+        return <Calculator size={17} />;
       case "unit":
-        return <ArrowRightLeft size={17} color="#14b8a6" />;
+        return <ArrowRightLeft size={17} />;
       case "command":
-        return <Terminal size={17} color="#38bdf8" />;
+        return <Terminal size={17} />;
       default:
         return item.id.includes("color") ? (
-          <Palette size={17} color="#22d3ee" />
+          <Palette size={17} />
         ) : (
-          <Command size={17} color="#22d3ee" />
+          <Command size={17} />
         );
     }
   };
@@ -209,7 +209,7 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
       >
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1 }}>
-            <Search size={18} color="#22d3ee" />
+            <Search size={18} />
             <input
               ref={inputRef}
               className="aether-input"
@@ -251,7 +251,7 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
                 padding: 12,
                 borderRadius: 12,
                 background: "rgba(0, 0, 0, 0.45)",
-                border: "1px solid rgba(34, 211, 238, 0.25)",
+                border: "1px solid var(--border-active)",
                 color: "var(--accent-cyan)",
                 fontSize: 12,
                 maxHeight: 150,
@@ -273,9 +273,9 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
                 textAlign: "left",
                 cursor: "pointer",
                 borderColor:
-                  idx === activeIndex ? "rgba(34, 211, 238, 0.55)" : "var(--border-subtle)",
+                  idx === activeIndex ? "var(--border-active)" : "var(--border-subtle)",
                 background:
-                  idx === activeIndex ? "rgba(34, 211, 238, 0.12)" : "var(--bg-elevated)",
+                  idx === activeIndex ? "var(--active-bg)" : "var(--bg-elevated)",
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>

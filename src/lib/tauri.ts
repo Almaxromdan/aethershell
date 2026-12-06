@@ -3,11 +3,13 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   BatchRenameRule,
+  BluetoothBattery,
   ClipboardEntry,
   ConversionResult,
   ConverterCapabilities,
   DiskAnalysis,
   IslandLiveState,
+  IslandEdge,
   IslandMode,
   LauncherResult,
   OrganizePlan,
@@ -62,8 +64,16 @@ export async function pickDirectory(): Promise<string | null> {
 }
 
 export const api = {
-  setIslandGeometry: (mode: IslandMode) =>
-    safeInvoke<void>("set_island_geometry", { mode }),
+  setIslandGeometry: (mode: IslandMode, edge: IslandEdge) =>
+    safeInvoke<void>("set_island_geometry", { mode, edge }),
+  seekMedia: (seconds: number) =>
+    safeInvoke<void>("seek_media_position", { seconds }),
+  getMediaThumbnail: () => safeInvoke<string | null>("get_media_thumbnail"),
+  getSystemVolume: () => safeInvoke<number>("get_system_volume_level"),
+  setSystemVolume: (level: number) =>
+    safeInvoke<void>("set_system_volume_level", { level }),
+  getBluetoothBatteries: () =>
+    safeInvoke<BluetoothBattery[]>("get_bluetooth_batteries"),
   openSpotlightModule: (module: string, droppedFiles?: string[]) =>
     safeInvoke<void>("open_spotlight_module", { module, droppedFiles }),
   closeSpotlight: () => safeInvoke<void>("close_spotlight"),

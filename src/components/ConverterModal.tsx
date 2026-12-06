@@ -63,7 +63,7 @@ const ConverterModal: React.FC<ConverterModalProps> = ({ initialFiles, onClose }
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <FileType size={18} color="#22d3ee" />
+            <FileType size={18} />
             <strong style={{ fontSize: 15 }}>Convertidor Universal Offline</strong>
           </div>
           <button className="btn-ghost" onClick={onClose}>
@@ -81,7 +81,7 @@ const ConverterModal: React.FC<ConverterModalProps> = ({ initialFiles, onClose }
           </div>
 
           <div className="dropzone-box" onClick={handleBrowse}>
-            <Upload size={22} color="#22d3ee" />
+            <Upload size={22} />
             <div style={{ fontWeight: 600, marginTop: 8 }}>
               Haz clic para seleccionar archivos a convertir offline
             </div>

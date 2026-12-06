@@ -36,7 +36,7 @@ const MonitorModal: React.FC<MonitorModalProps> = ({
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <Activity size={18} color="#22d3ee" />
+            <Activity size={18} />
             <strong style={{ fontSize: 15 }}>Monitor Simplificado y Depuración RAM</strong>
             <span className="pill pill-cyan">{snapshot.health_label}</span>
           </div>
@@ -61,7 +61,7 @@ const MonitorModal: React.FC<MonitorModalProps> = ({
             <div className="list-card" style={{ flexDirection: "column", alignItems: "stretch" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
-                  <Cpu size={15} color="#22d3ee" /> Procesador
+                  <Cpu size={15} /> Procesador
                 </span>
                 <strong>{snapshot.cpu_percent.toFixed(1)}%</strong>
               </div>
@@ -76,7 +76,7 @@ const MonitorModal: React.FC<MonitorModalProps> = ({
             <div className="list-card" style={{ flexDirection: "column", alignItems: "stretch" }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
-                  <MemoryStick size={15} color="#14b8a6" /> Memoria RAM
+                  <MemoryStick size={15} /> Memoria RAM
                 </span>
                 <strong>
                   {snapshot.ram_used_gb} / {snapshot.ram_total_gb} GB

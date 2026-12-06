@@ -112,7 +112,7 @@ const FilesModal: React.FC<FilesModalProps> = ({ initialFiles, onClose }) => {
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <FolderKanban size={18} color="#22d3ee" />
+            <FolderKanban size={18} />
             <strong style={{ fontSize: 15 }}>Dropzone, Descargas y Disco</strong>
           </div>
           <button className="btn-ghost" onClick={onClose}>
@@ -151,7 +151,7 @@ const FilesModal: React.FC<FilesModalProps> = ({ initialFiles, onClose }) => {
           {tab === "rename" && (
             <>
               <div className="dropzone-box" onClick={handleSelectRenameFiles}>
-                <Upload size={20} color="#22d3ee" />
+                <Upload size={20} />
                 <div style={{ fontWeight: 600, marginTop: 6 }}>
                   Seleccionar lote de archivos para renombrar
                 </div>
@@ -215,12 +215,12 @@ const FilesModal: React.FC<FilesModalProps> = ({ initialFiles, onClose }) => {
                         <span className="muted mono" style={{ fontSize: 12 }}>
                           {item.original_name}
                         </span>
-                        <span style={{ color: "#22d3ee" }}>→</span>
+                        <span style={{ color: "var(--accent)" }}>→</span>
                         <span
                           className="mono"
                           style={{
                             fontSize: 12.5,
-                            color: item.conflict ? "#fb7185" : "#eef6fb",
+                            color: item.conflict ? "#fb7185" : "var(--text-primary)",
                           }}
                         >
                           {item.new_name}

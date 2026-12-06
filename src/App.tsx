@@ -1,10 +1,16 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Activity,
+  Bell,
   BatteryCharging,
+  Bluetooth,
   Calendar,
+  Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Clipboard,
   Command,
@@ -19,6 +25,7 @@ import {
   Pause,
   Pin,
   Play,
+  Plus,
   Power,
   RotateCcw,
   Settings,
@@ -28,11 +35,14 @@ import {
   Terminal,
   Trash2,
   Upload,
+  Volume2,
+  X,
   Zap,
 } from "lucide-react";
 import { api, getWindowRole, isTauriEnv, pickFiles, safeListen } from "./lib/tauri";
 import type {
   AppSettings,
+  BluetoothBattery,
   ClipboardEntry,
   IslandLiveState,
   IslandTab,
@@ -40,6 +50,7 @@ import type {
   ProfileId,
   ProfileMeta,
   RamPurgeReport,
+  Reminder,
   ShellIntegrationStatus,
   SystemSnapshot,
 } from "./types";
@@ -53,9 +64,11 @@ const ErgonomicsModal = lazy(() => import("./components/ErgonomicsModal"));
 const SettingsModal = lazy(() => import("./components/SettingsModal"));
 
 const SETTINGS_KEY = "aethershell.settings.v1";
+const REMINDERS_KEY = "aethershell.reminders.v1";
 
 const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
+  edge: "top",
   glassOpacity: 0.72,
   autoPurgeRam: false,
   tabOrder: ["media", "dropzone", "system", "calendar", "apps"],
@@ -81,35 +94,42 @@ function loadSettings(): AppSettings {
   }
 }
 
+function loadReminders(): Reminder[] {
+  try {
+    const raw = localStorage.getItem(REMINDERS_KEY);
+    return raw ? (JSON.parse(raw) as Reminder[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+function ymd(d: Date): string {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function fmtTime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0 ? `${h}:${pad2(m)}:${pad2(r)}` : `${m}:${pad2(r)}`;
+}
+
+function parseJump(text: string): number | null {
+  const parts = text.trim().split(":").map((p) => Number(p));
+  if (parts.length === 0 || parts.length > 3 || parts.some((p) => Number.isNaN(p) || p < 0)) {
+    return null;
+  }
+  return parts.reduce((acc, p) => acc * 60 + p, 0);
+}
+
 const PROFILES: ProfileMeta[] = [
-  {
-    id: "work",
-    label: "Trabajo",
-    subtitle: "Telemetría activa · Regla 20-20-20",
-    telemetryMs: 2500,
-    ergoActive: true,
-  },
-  {
-    id: "focus",
-    label: "Enfoque",
-    subtitle: "Mínimo ruido · Telemetría suave",
-    telemetryMs: 5000,
-    ergoActive: true,
-  },
-  {
-    id: "game",
-    label: "Juego",
-    subtitle: "Pausa animaciones · Eco RAM",
-    telemetryMs: 12000,
-    ergoActive: false,
-  },
-  {
-    id: "meeting",
-    label: "Reunión",
-    subtitle: "Silencia pausas en llamadas",
-    telemetryMs: 4500,
-    ergoActive: false,
-  },
+  { id: "work", label: "Trabajo", subtitle: "Telemetría activa · Regla 20-20-20", telemetryMs: 2500, ergoActive: true },
+  { id: "focus", label: "Enfoque", subtitle: "Mínimo ruido · Telemetría suave", telemetryMs: 5000, ergoActive: true },
+  { id: "game", label: "Juego", subtitle: "Pausa animaciones · Eco RAM", telemetryMs: 12000, ergoActive: false },
+  { id: "meeting", label: "Reunión", subtitle: "Silencia pausas en llamadas", telemetryMs: 4500, ergoActive: false },
 ];
 
 const INITIAL_SNAPSHOT: SystemSnapshot = {
@@ -130,17 +150,17 @@ const INITIAL_LIVE: IslandLiveState = {
     title: "",
     artist: "",
     source_app: "",
+    source_label: "",
+    position_sec: 0,
+    duration_sec: 0,
+    can_seek: false,
   },
-  power: {
-    has_battery: true,
-    battery_percent: 85,
-    is_charging: false,
-    device_label: "Windows 11",
-  },
+  power: { has_battery: true, battery_percent: 85, is_charging: false, device_label: "Windows 11" },
 };
 
 const WORK_CYCLE_SEC = 20 * 60;
 const BREAK_SEC = 20;
+const WEEK_DAYS = ["L", "M", "X", "J", "V", "S", "D"];
 
 export function App() {
   const windowRole = useMemo(() => getWindowRole(), []);
@@ -162,23 +182,41 @@ export function App() {
   });
   const [snapshot, setSnapshot] = useState<SystemSnapshot>(INITIAL_SNAPSHOT);
   const [liveState, setLiveState] = useState<IslandLiveState>(INITIAL_LIVE);
+  const [liveAt, setLiveAt] = useState(() => Date.now());
+  const [thumb, setThumb] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<ClipboardEntry[]>([]);
   const [droppedFiles, setDroppedFiles] = useState<string[]>([]);
-  const [purgeToast, setPurgeToast] = useState<string | null>(null);
 
-  // Instant Spotlight timer inside Island
-  const [customTimerSec, setCustomTimerSec] = useState<number | null>(null);
+  // Media extras
+  const [seekDraft, setSeekDraft] = useState<number | null>(null);
+  const [jumpText, setJumpText] = useState("");
+  const [volume, setVolume] = useState(0.5);
+  const [btBatteries, setBtBatteries] = useState<BluetoothBattery[]>([]);
+  const btFetchedRef = useRef(0);
 
-  // 20-20-20 Ergonomics state
+  // Toasts
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  // Instant timer (from Spotlight)
+  const [timerEnd, setTimerEnd] = useState<number | null>(null);
+
+  // Agenda
+  const [reminders, setReminders] = useState<Reminder[]>(() => loadReminders());
+  const remindersRef = useRef<Reminder[]>(reminders);
+  const [viewMonth, setViewMonth] = useState(() => new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+  const [selectedDate, setSelectedDate] = useState(() => ymd(new Date()));
+  const [remTitle, setRemTitle] = useState("");
+  const [remTime, setRemTime] = useState("09:00");
+
+  // 20-20-20
   const [secondsUntilBreak, setSecondsUntilBreak] = useState(WORK_CYCLE_SEC);
   const [ergoEnabled, setErgoEnabled] = useState(true);
   const [breakRemaining, setBreakRemaining] = useState<number | null>(null);
   const [breaksCompleted, setBreaksCompleted] = useState(0);
 
-  // Spotlight window active module
-  const [spotlightModule, setSpotlightModule] = useState<
-    ModuleId | "restore" | "ergo_break"
-  >("launcher");
+  // Spotlight window
+  const [spotlightModule, setSpotlightModule] = useState<ModuleId | "restore" | "ergo_break">("launcher");
   const [spotlightFiles, setSpotlightFiles] = useState<string[]>([]);
 
   const collapseTimerRef = useRef<number | null>(null);
@@ -189,8 +227,8 @@ export function App() {
     () => PROFILES.find((p) => p.id === activeProfile) ?? PROFILES[0],
     [activeProfile]
   );
-
   const lowPowerActive = fullscreenBusy || activeProfile === "game";
+  const vertical = settings.edge === "left" || settings.edge === "right";
 
   const visibleTabs = useMemo(() => {
     const list = settings.tabOrder.filter((t) => !settings.hiddenTabs.includes(t));
@@ -198,12 +236,9 @@ export function App() {
   }, [settings.tabOrder, settings.hiddenTabs]);
 
   useEffect(() => {
-    if (!visibleTabs.includes(activeTab)) {
-      setActiveTab(visibleTabs[0]);
-    }
+    if (!visibleTabs.includes(activeTab)) setActiveTab(visibleTabs[0]);
   }, [visibleTabs, activeTab]);
 
-  // Apply pure black / light theme and glass opacity CSS variables
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", settings.theme);
     document.documentElement.style.setProperty("--glass-alpha", String(settings.glassOpacity));
@@ -214,96 +249,130 @@ export function App() {
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
     } catch {
-      // ignore storage errors
+      // ignore
     }
-    if (isTauriEnv()) {
-      api.syncShellEvent("aether://settings-changed", next).catch(() => {});
+    if (isTauriEnv()) api.syncShellEvent("aether://settings-changed", next).catch(() => {});
+  }, []);
+
+  const pushToast = useCallback((text: string, ms = 4500) => {
+    setToast(text);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), ms);
+  }, []);
+
+  const applyLive = useCallback((live: IslandLiveState) => {
+    setLiveState(live);
+    setLiveAt(Date.now());
+  }, []);
+
+  const persistReminders = useCallback((next: Reminder[]) => {
+    remindersRef.current = next;
+    setReminders(next);
+    try {
+      localStorage.setItem(REMINDERS_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
     }
   }, []);
 
-  // Sync settings, profile, and instant timers across windows
+  // Island geometry: follows expanded state and configured edge
   useEffect(() => {
-    let unlistenSettings: (() => void) | undefined;
-    let unlistenTimer: (() => void) | undefined;
-    let unlistenOpenSpotlight: (() => void) | undefined;
+    if (!isTauriEnv() || windowRole !== "main") return;
+    api.setIslandGeometry(expanded ? "expanded" : "compact", settings.edge).catch(() => {});
+  }, [expanded, settings.edge, windowRole]);
 
-    safeListen<AppSettings>("aether://settings-changed", (next) => {
-      setSettings(next);
-    }).then((fn) => {
-      unlistenSettings = fn;
+  // Cross-window events
+  useEffect(() => {
+    let unSettings: (() => void) | undefined;
+    let unTimer: (() => void) | undefined;
+    let unOpen: (() => void) | undefined;
+
+    safeListen<AppSettings>("aether://settings-changed", (next) => setSettings(next)).then((fn) => {
+      unSettings = fn;
     });
-
     safeListen<number>("aether://start-timer", (secs) => {
-      if (typeof secs === "number" && secs > 0) {
-        setCustomTimerSec(secs);
-      }
+      if (typeof secs === "number" && secs > 0) setTimerEnd(Date.now() + secs * 1000);
     }).then((fn) => {
-      unlistenTimer = fn;
+      unTimer = fn;
     });
-
     if (windowRole === "spotlight") {
-      safeListen<{ module: string; dropped_files: string[] }>(
-        "aether://open-spotlight",
-        (payload) => {
-          setSpotlightModule((payload.module as ModuleId | "restore" | "ergo_break") || "launcher");
-          setSpotlightFiles(payload.dropped_files ?? []);
-          if (payload.module === "ergo_break") {
-            setBreakRemaining(BREAK_SEC);
-          }
-        }
-      ).then((fn) => {
-        unlistenOpenSpotlight = fn;
+      safeListen<{ module: string; dropped_files: string[] }>("aether://open-spotlight", (payload) => {
+        setSpotlightModule((payload.module as ModuleId | "restore" | "ergo_break") || "launcher");
+        setSpotlightFiles(payload.dropped_files ?? []);
+        if (payload.module === "ergo_break") setBreakRemaining(BREAK_SEC);
+      }).then((fn) => {
+        unOpen = fn;
       });
     }
-
     return () => {
-      unlistenSettings?.();
-      unlistenTimer?.();
-      unlistenOpenSpotlight?.();
+      unSettings?.();
+      unTimer?.();
+      unOpen?.();
     };
   }, [windowRole]);
 
-  // Live clock
+  // Clock
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(id);
   }, []);
 
-  // Close centered spotlight window on Escape
+  // Escape closes Spotlight
   useEffect(() => {
     if (windowRole !== "spotlight") return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        api.closeSpotlight().catch(() => {});
-      }
+      if (e.key === "Escape") api.closeSpotlight().catch(() => {});
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [windowRole]);
 
-  // Custom timer countdown
+  // Instant timer completion
   useEffect(() => {
-    if (customTimerSec === null) return;
-    const id = window.setInterval(() => {
-      setCustomTimerSec((prev) => {
-        if (prev === null || prev <= 1) return null;
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [customTimerSec !== null]);
+    if (windowRole !== "main" || timerEnd === null) return;
+    if (Date.now() >= timerEnd) {
+      setTimerEnd(null);
+      pushToast("⏱ Temporizador terminado", 9000);
+    }
+  }, [now, timerEnd, windowRole, pushToast]);
 
-  // Load initial status & clipboard
+  // Reminder notifications (check each minute)
+  useEffect(() => {
+    if (windowRole !== "main") return;
+    const today = ymd(now);
+    const hm = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+    const due = remindersRef.current.filter(
+      (r) => !r.done && !r.notified && (r.date < today || (r.date === today && r.time <= hm))
+    );
+    if (due.length > 0) {
+      const ids = new Set(due.map((d) => d.id));
+      persistReminders(remindersRef.current.map((r) => (ids.has(r.id) ? { ...r, notified: true } : r)));
+      pushToast(`🔔 ${due[0].title}${due.length > 1 ? ` (+${due.length - 1})` : ""}`, 10000);
+    }
+  }, [now.getMinutes(), now.getHours(), now.getDate(), windowRole, persistReminders, pushToast]);
+
+  // Initial data
   useEffect(() => {
     if (!isTauriEnv()) return;
     api.getShellStatus().then(setShellStatus).catch(() => {});
     api.getClipboardHistory().then(setClipboard).catch(() => {});
-    if (windowRole === "main") {
-      api.getIslandLive().then(setLiveState).catch(() => {});
-    }
-  }, [windowRole]);
+    if (windowRole === "main") api.getIslandLive().then(applyLive).catch(() => {});
+  }, [windowRole, applyLive]);
 
-  // Native OS file drag-and-drop onto the top-notch Dynamic Island
+  // Album art / video thumbnail follows the current track
+  const mediaKey = liveState.media.has_session
+    ? `${liveState.media.title}|${liveState.media.artist}|${liveState.media.source_app}`
+    : "";
+  useEffect(() => {
+    if (windowRole !== "main" || !isTauriEnv()) return;
+    if (!mediaKey) {
+      setThumb(null);
+      return;
+    }
+    api.getMediaThumbnail().then((t) => setThumb(t ?? null)).catch(() => setThumb(null));
+  }, [mediaKey, windowRole]);
+
+  // Native drag & drop onto the island
   useEffect(() => {
     if (!isTauriEnv() || windowRole !== "main") return;
     let unlisten: (() => void) | undefined;
@@ -329,33 +398,32 @@ export function App() {
     return () => unlisten?.();
   }, [windowRole]);
 
-  // Listen to backend Tauri events
+  // Backend events
   useEffect(() => {
-    let unlistenPower: (() => void) | undefined;
-    let unlistenClip: (() => void) | undefined;
-
-    safeListen<boolean>("aether://power-mode", (busy) => {
-      setFullscreenBusy(busy);
-    }).then((fn) => {
-      unlistenPower = fn;
+    let unPower: (() => void) | undefined;
+    let unClip: (() => void) | undefined;
+    safeListen<boolean>("aether://power-mode", (busy) => setFullscreenBusy(busy)).then((fn) => {
+      unPower = fn;
     });
-
-    safeListen<ClipboardEntry>("aether://clipboard-updated", () => {
+    safeListen<ClipboardEntry>("aether://clipboard-updated", (entry) => {
       api.getClipboardHistory().then(setClipboard).catch(() => {});
+      if (windowRole === "main" && entry?.preview) {
+        pushToast(`📋 ${entry.preview.replace(/\s+/g, " ").slice(0, 34)}`, 2600);
+      }
     }).then((fn) => {
-      unlistenClip = fn;
+      unClip = fn;
     });
-
     return () => {
-      unlistenPower?.();
-      unlistenClip?.();
+      unPower?.();
+      unClip?.();
     };
-  }, []);
+  }, [windowRole, pushToast]);
 
-  // Poll telemetry & live SMTC/battery state (main Island window)
+  // Telemetry + live media polling (main window)
   useEffect(() => {
     if (!isTauriEnv() || windowRole !== "main") return;
     let cancelled = false;
+    const mediaTabOpen = expanded && activeTab === "media";
 
     const refresh = () => {
       if (lowPowerActive && !expanded) return;
@@ -365,58 +433,65 @@ export function App() {
           if (cancelled) return;
           setSnapshot(s);
           const nowMs = Date.now();
-          if (
-            settings.autoPurgeRam &&
-            s.ram_percent >= 82 &&
-            nowMs - lastAutoPurgeRef.current > 180_000
-          ) {
+          if (settings.autoPurgeRam && s.ram_percent >= 82 && nowMs - lastAutoPurgeRef.current > 180_000) {
             lastAutoPurgeRef.current = nowMs;
-            api.purgeRam().catch(() => {});
+            api.purgeRam().then((r) => pushToast(`RAM liberada: -${r.freed_mb} MB`)).catch(() => {});
           }
         })
         .catch(() => {});
+    };
+    const refreshLive = () => {
       api
         .getIslandLive()
-        .then((live) => {
-          if (!cancelled) setLiveState(live);
+        .then((l) => {
+          if (!cancelled) applyLive(l);
         })
         .catch(() => {});
     };
 
     refresh();
-    const timer = window.setInterval(refresh, currentProfileMeta.telemetryMs);
+    refreshLive();
+    const t1 = window.setInterval(refresh, currentProfileMeta.telemetryMs);
+    const t2 = window.setInterval(refreshLive, mediaTabOpen ? 1000 : Math.max(2500, currentProfileMeta.telemetryMs));
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearInterval(t1);
+      window.clearInterval(t2);
     };
-  }, [currentProfileMeta.telemetryMs, lowPowerActive, expanded, windowRole, settings.autoPurgeRam]);
+  }, [currentProfileMeta.telemetryMs, lowPowerActive, expanded, activeTab, windowRole, settings.autoPurgeRam, applyLive, pushToast]);
 
-  // 20-20-20 timer loop (main Island window)
+  // System volume when the media tab opens
   useEffect(() => {
-    if (windowRole !== "main" || !ergoEnabled || !currentProfileMeta.ergoActive || lowPowerActive) {
-      return;
-    }
+    if (windowRole !== "main" || !isTauriEnv() || !expanded || activeTab !== "media") return;
+    api.getSystemVolume().then(setVolume).catch(() => {});
+  }, [expanded, activeTab, windowRole]);
 
+  // Bluetooth batteries when the system tab opens (cached 60s)
+  useEffect(() => {
+    if (windowRole !== "main" || !isTauriEnv() || !expanded || activeTab !== "system") return;
+    if (Date.now() - btFetchedRef.current < 60_000) return;
+    btFetchedRef.current = Date.now();
+    api.getBluetoothBatteries().then(setBtBatteries).catch(() => {});
+  }, [expanded, activeTab, windowRole]);
+
+  // 20-20-20 cycle
+  useEffect(() => {
+    if (windowRole !== "main" || !ergoEnabled || !currentProfileMeta.ergoActive || lowPowerActive) return;
     const timer = window.setInterval(() => {
       setSecondsUntilBreak((prev) => {
         if (prev <= 1) {
-          if (isTauriEnv()) {
-            api.openSpotlightModule("ergo_break").catch(() => {});
-          }
+          if (isTauriEnv()) api.openSpotlightModule("ergo_break").catch(() => {});
           return WORK_CYCLE_SEC;
         }
         return prev - 1;
       });
     }, 1000);
-
     return () => window.clearInterval(timer);
   }, [windowRole, ergoEnabled, currentProfileMeta.ergoActive, lowPowerActive]);
 
-  // 20s break countdown inside Spotlight window
+  // 20s countdown in Spotlight
   useEffect(() => {
-    if (windowRole !== "spotlight" || spotlightModule !== "ergo_break" || breakRemaining === null) {
-      return;
-    }
+    if (windowRole !== "spotlight" || spotlightModule !== "ergo_break" || breakRemaining === null) return;
     const id = window.setInterval(() => {
       setBreakRemaining((prev) => {
         if (prev === null) return null;
@@ -431,7 +506,7 @@ export function App() {
     return () => window.clearInterval(id);
   }, [windowRole, spotlightModule, breakRemaining]);
 
-  const expandIslandSmoothly = () => {
+  function expandIslandSmoothly() {
     if (collapseTimerRef.current) {
       window.clearTimeout(collapseTimerRef.current);
       collapseTimerRef.current = null;
@@ -441,69 +516,77 @@ export function App() {
       retractTimerRef.current = null;
     }
     setIsCollapsing(false);
-    if (!expanded) {
-      if (isTauriEnv()) {
-        api.setIslandGeometry("expanded").catch(() => {});
-      }
-      setExpanded(true);
-    }
-  };
+    setExpanded(true);
+  }
 
-  const collapseIslandSmoothly = () => {
+  function collapseIslandSmoothly() {
     if (!expanded) return;
     setIsCollapsing(true);
     retractTimerRef.current = window.setTimeout(() => {
       setExpanded(false);
       setIsCollapsing(false);
-      if (isTauriEnv()) {
-        api.setIslandGeometry("compact").catch(() => {});
-      }
     }, 230);
-  };
+  }
 
   const handleMouseLeaveIsland = () => {
     if (pinnedOpen) return;
-    collapseTimerRef.current = window.setTimeout(() => {
-      collapseIslandSmoothly();
-    }, 340);
+    collapseTimerRef.current = window.setTimeout(() => collapseIslandSmoothly(), 340);
   };
 
   const handleSelectProfile = useCallback(async (id: ProfileId) => {
     setActiveProfile(id);
-    if (isTauriEnv()) {
-      await api.setProfilePowerMode(id).catch(() => {});
-    }
+    if (isTauriEnv()) await api.setProfilePowerMode(id).catch(() => {});
   }, []);
 
   const handleToggleTaskbar = async () => {
-    const nextHide = !shellStatus.taskbar_hidden;
-    if (isTauriEnv()) {
-      const hidden = await api.toggleTaskbarHidden(nextHide);
-      setShellStatus((s) => ({ ...s, taskbar_hidden: hidden }));
-    }
+    if (!isTauriEnv()) return;
+    const hidden = await api.toggleTaskbarHidden(!shellStatus.taskbar_hidden);
+    setShellStatus((s) => ({ ...s, taskbar_hidden: hidden }));
   };
 
   const handleToggleFastBoot = async () => {
-    const next = !shellStatus.fast_boot_enabled;
-    if (isTauriEnv()) {
-      const enabled = await api.setFastBootMode(next);
-      setShellStatus((s) => ({ ...s, fast_boot_enabled: enabled }));
-    }
+    if (!isTauriEnv()) return;
+    const enabled = await api.setFastBootMode(!shellStatus.fast_boot_enabled);
+    setShellStatus((s) => ({ ...s, fast_boot_enabled: enabled }));
   };
 
   const handleMediaAction = async (action: "play_pause" | "next" | "prev") => {
     if (!isTauriEnv()) return;
     await api.controlMedia(action).catch(() => {});
-    window.setTimeout(() => {
-      api.getIslandLive().then(setLiveState).catch(() => {});
-    }, 180);
+    window.setTimeout(() => api.getIslandLive().then(applyLive).catch(() => {}), 220);
+  };
+
+  const commitSeek = (seconds: number | null) => {
+    if (seconds === null || !isTauriEnv()) {
+      setSeekDraft(null);
+      return;
+    }
+    setSeekDraft(null);
+    api
+      .seekMedia(seconds)
+      .then(() => api.getIslandLive().then(applyLive))
+      .catch((e) => pushToast(String(e), 3000));
+  };
+
+  const handleJump = () => {
+    const secs = parseJump(jumpText);
+    if (secs === null) {
+      pushToast("Formato válido: mm:ss", 2500);
+      return;
+    }
+    setJumpText("");
+    commitSeek(secs);
+  };
+
+  const handleVolume = (v: number) => {
+    setVolume(v);
+    if (isTauriEnv()) api.setSystemVolume(v).catch(() => {});
   };
 
   const handleQuickPurgeRam = async () => {
     if (!isTauriEnv()) return;
     const rep: RamPurgeReport = await api.purgeRam();
-    setPurgeToast(`RAM depurada: -${rep.freed_mb} MB (${rep.after_used_gb} GB usados)`);
-    window.setTimeout(() => setPurgeToast(null), 4000);
+    pushToast(`RAM liberada: -${rep.freed_mb} MB (${rep.after_used_gb} GB en uso)`);
   };
 
   const handlePickDropzoneFiles = async () => {
@@ -515,32 +598,63 @@ export function App() {
   };
 
   const openModuleInCenter = (mod: ModuleId | "restore" | "ergo_break") => {
-    if (isTauriEnv()) {
-      api.openSpotlightModule(mod, droppedFiles).catch(() => {});
-    } else {
-      setSpotlightModule(mod);
-    }
+    if (isTauriEnv()) api.openSpotlightModule(mod, droppedFiles).catch(() => {});
     setPinnedOpen(false);
     collapseIslandSmoothly();
   };
 
-  const timeFormatted = now.toLocaleTimeString("es-ES", {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const addReminder = () => {
+    const title = remTitle.trim();
+    if (!title) return;
+    const r: Reminder = {
+      id: `r-${Date.now()}`,
+      date: selectedDate,
+      time: remTime || "09:00",
+      title,
+      done: false,
+      notified: false,
+    };
+    persistReminders([...remindersRef.current, r]);
+    setRemTitle("");
+    pushToast(`Recordatorio guardado · ${r.time}`, 2200);
+  };
+
+  const toggleReminder = (id: string) =>
+    persistReminders(remindersRef.current.map((r) => (r.id === id ? { ...r, done: !r.done } : r)));
+  const deleteReminder = (id: string) => persistReminders(remindersRef.current.filter((r) => r.id !== id));
+
+  const timeFormatted = now.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
   const ergoMins = Math.floor(secondsUntilBreak / 60);
   const ergoSecs = secondsUntilBreak % 60;
+  const timerRemaining = timerEnd === null ? null : Math.max(0, Math.ceil((timerEnd - now.getTime()) / 1000));
 
-  const calendarDays = useMemo(() => {
-    const year = now.getFullYear();
-    const month = now.getMonth();
-    const firstDay = new Date(year, month, 1);
-    const startOffset = (firstDay.getDay() + 6) % 7;
-    const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const cells: Array<number | null> = Array(startOffset).fill(null);
-    for (let d = 1; d <= daysInMonth; d++) cells.push(d);
+  const media = liveState.media;
+  const estPos = media.is_playing
+    ? Math.min(media.duration_sec || Number.MAX_SAFE_INTEGER, media.position_sec + Math.max(0, now.getTime() - liveAt) / 1000)
+    : media.position_sec;
+  const seekValue = seekDraft ?? estPos;
+  const seekPct = media.duration_sec > 0 ? Math.min(100, (seekValue / media.duration_sec) * 100) : 0;
+
+  const monthCells = useMemo(() => {
+    const y = viewMonth.getFullYear();
+    const m = viewMonth.getMonth();
+    const offset = (new Date(y, m, 1).getDay() + 6) % 7;
+    const days = new Date(y, m + 1, 0).getDate();
+    const cells: Array<number | null> = Array(offset).fill(null);
+    for (let d = 1; d <= days; d++) cells.push(d);
     return cells;
-  }, [now.getFullYear(), now.getMonth()]);
+  }, [viewMonth]);
+
+  const pendingByDate = useMemo(() => {
+    const map = new Map<string, number>();
+    reminders.filter((r) => !r.done).forEach((r) => map.set(r.date, (map.get(r.date) ?? 0) + 1));
+    return map;
+  }, [reminders]);
+
+  const dayReminders = useMemo(
+    () => reminders.filter((r) => r.date === selectedDate).sort((a, b) => a.time.localeCompare(b.time)),
+    [reminders, selectedDate]
+  );
 
   const ringR = 7.5;
   const ringCirc = 2 * Math.PI * ringR;
@@ -548,31 +662,20 @@ export function App() {
 
   const tabMeta: Record<IslandTab, { label: string; icon: JSX.Element }> = {
     media: { label: "Música", icon: <Music size={12} /> },
-    dropzone: {
-      label: droppedFiles.length > 0 ? `Dropzone (${droppedFiles.length})` : "Dropzone",
-      icon: <Upload size={12} />,
-    },
+    dropzone: { label: droppedFiles.length > 0 ? `Dropzone (${droppedFiles.length})` : "Dropzone", icon: <Upload size={12} /> },
     system: { label: "Sistema", icon: <Cpu size={12} /> },
     calendar: { label: "Agenda", icon: <Calendar size={12} /> },
     apps: { label: "Módulos", icon: <Grid size={12} /> },
   };
 
-  /* =====================================================================
-     WINDOW 2: CENTERED TRANSPARENT SPOTLIGHT & MODULE DRAWERS
-     ===================================================================== */
+  /* ===================== CENTERED SPOTLIGHT / DRAWERS ===================== */
   if (windowRole === "spotlight") {
     const closeCenter = () => {
-      if (isTauriEnv()) {
-        api.closeSpotlight().catch(() => {});
-      }
+      if (isTauriEnv()) api.closeSpotlight().catch(() => {});
     };
-
-    const switchSpotlightModule = async (mod: ModuleId | "restore" | "ergo_break") => {
-      if (isTauriEnv()) {
-        await api.openSpotlightModule(mod, spotlightFiles);
-      } else {
-        setSpotlightModule(mod);
-      }
+    const switchModule = async (mod: ModuleId | "restore" | "ergo_break") => {
+      if (isTauriEnv()) await api.openSpotlightModule(mod, spotlightFiles);
+      else setSpotlightModule(mod);
     };
 
     return (
@@ -581,18 +684,14 @@ export function App() {
           {spotlightModule === "launcher" && (
             <LauncherModal
               onClose={closeCenter}
-              onOpenModule={(m) => switchSpotlightModule(m)}
+              onOpenModule={(m) => switchModule(m)}
               onSelectProfile={handleSelectProfile}
               onToggleTheme={() =>
-                updateSettings({
-                  ...settings,
-                  theme: settings.theme === "dark" ? "light" : "dark",
-                })
+                updateSettings({ ...settings, theme: settings.theme === "dark" ? "light" : "dark" })
               }
-              onRequestRestoreWin11={() => switchSpotlightModule("restore")}
+              onRequestRestoreWin11={() => switchModule("restore")}
             />
           )}
-
           {spotlightModule === "clipboard" && (
             <ClipboardModal
               entries={clipboard}
@@ -614,7 +713,6 @@ export function App() {
               onClose={closeCenter}
             />
           )}
-
           {spotlightModule === "monitor" && (
             <MonitorModal
               snapshot={snapshot}
@@ -624,15 +722,8 @@ export function App() {
               onClose={closeCenter}
             />
           )}
-
-          {spotlightModule === "converter" && (
-            <ConverterModal initialFiles={spotlightFiles} onClose={closeCenter} />
-          )}
-
-          {spotlightModule === "files" && (
-            <FilesModal initialFiles={spotlightFiles} onClose={closeCenter} />
-          )}
-
+          {spotlightModule === "converter" && <ConverterModal initialFiles={spotlightFiles} onClose={closeCenter} />}
+          {spotlightModule === "files" && <FilesModal initialFiles={spotlightFiles} onClose={closeCenter} />}
           {spotlightModule === "ergonomics" && (
             <ErgonomicsModal
               secondsUntilBreak={secondsUntilBreak}
@@ -642,12 +733,11 @@ export function App() {
               onResetErgo={() => setSecondsUntilBreak(WORK_CYCLE_SEC)}
               onStartBreakNow={() => {
                 setBreakRemaining(BREAK_SEC);
-                switchSpotlightModule("ergo_break");
+                switchModule("ergo_break");
               }}
               onClose={closeCenter}
             />
           )}
-
           {spotlightModule === "settings" && (
             <SettingsModal
               settings={settings}
@@ -655,7 +745,7 @@ export function App() {
               onUpdateSettings={updateSettings}
               onToggleTaskbar={handleToggleTaskbar}
               onToggleFastBoot={handleToggleFastBoot}
-              onRequestRestoreWin11={() => switchSpotlightModule("restore")}
+              onRequestRestoreWin11={() => switchModule("restore")}
               onClose={closeCenter}
             />
           )}
@@ -665,15 +755,9 @@ export function App() {
           <div className="modal-backdrop">
             <div
               className="modal-panel"
-              style={{
-                alignItems: "center",
-                justifyContent: "center",
-                padding: 28,
-                textAlign: "center",
-                gap: 12,
-              }}
+              style={{ alignItems: "center", justifyContent: "center", padding: 28, textAlign: "center", gap: 12 }}
             >
-              <Eye size={40} color="var(--accent-cyan)" />
+              <Eye size={40} />
               <h2 style={{ margin: 0, fontSize: 22 }}>Descanso visual 20-20-20</h2>
               <p className="muted" style={{ maxWidth: 400, fontSize: 13.5, margin: 0 }}>
                 Mira un punto a 6 metros de distancia y relaja la vista.
@@ -697,8 +781,8 @@ export function App() {
               <div className="modal-body">
                 <p className="muted" style={{ margin: 0, lineHeight: 1.55 }}>
                   Esta acción volverá a mostrar la barra clásica de Windows 11 (
-                  <span className="mono">Shell_TrayWnd</span>), eliminará{" "}
-                  <span className="mono">--fast-boot</span> y cerrará AetherShell limpiamente.
+                  <span className="mono">Shell_TrayWnd</span>), eliminará <span className="mono">--fast-boot</span> y
+                  cerrará AetherShell limpiamente.
                 </p>
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: "auto" }}>
                   <button className="btn-ghost" onClick={closeCenter}>
@@ -720,13 +804,21 @@ export function App() {
     );
   }
 
-  /* =====================================================================
-     WINDOW 1: FLUSH TOP-NOTCH DYNAMIC ISLAND
-     ===================================================================== */
+  /* ===================== DYNAMIC ISLAND (any screen edge) ===================== */
+  const pillClass = [
+    "island-pill",
+    expanded ? "is-expanded" : "is-compact",
+    `edge-${settings.edge}`,
+    vertical ? "is-vertical" : "",
+    isCollapsing ? "is-collapsing" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
     <div className={`island-viewport ${lowPowerActive ? "low-power-mode" : ""}`}>
       <div
-        className={`island-pill ${expanded ? "is-expanded" : "is-compact"} ${isCollapsing ? "is-collapsing" : ""}`}
+        className={pillClass}
         onMouseEnter={expandIslandSmoothly}
         onMouseLeave={handleMouseLeaveIsland}
         onClick={() => {
@@ -736,21 +828,22 @@ export function App() {
         {!expanded ? (
           <>
             <div className="island-compact-left">
-              <span className="brand-orb" />
-              {customTimerSec !== null ? (
-                <span className="island-compact-title mono" style={{ color: "var(--accent-cyan)" }}>
-                  ⏱ {Math.floor(customTimerSec / 60)}:
-                  {String(customTimerSec % 60).padStart(2, "0")}
+              {thumb && media.has_session ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
+              {toast ? (
+                <span className="island-compact-title compact-toast">{toast}</span>
+              ) : timerRemaining !== null ? (
+                <span className="island-compact-title mono">
+                  ⏱ {Math.floor(timerRemaining / 60)}:{pad2(timerRemaining % 60)}
                 </span>
-              ) : liveState.media.has_session ? (
+              ) : media.has_session ? (
                 <>
-                  <div className={`eq-bars ${liveState.media.is_playing ? "playing" : "paused"}`}>
+                  <div className={`eq-bars ${media.is_playing ? "playing" : "paused"}`}>
                     <span className="eq-bar" />
                     <span className="eq-bar" />
                     <span className="eq-bar" />
                     <span className="eq-bar" />
                   </div>
-                  <span className="island-compact-title">{liveState.media.title}</span>
+                  <span className="island-compact-title">{media.title}</span>
                 </>
               ) : (
                 <span className="island-compact-title">
@@ -760,26 +853,19 @@ export function App() {
             </div>
 
             <div className="island-compact-right">
-              {lowPowerActive && <Zap size={12} color="#fbbf24" />}
-              <span className="muted mono" style={{ fontSize: 11 }}>
+              {lowPowerActive && <Zap size={12} />}
+              <span className="muted mono compact-cpu" style={{ fontSize: 11 }}>
                 {snapshot.cpu_percent.toFixed(0)}%
               </span>
               <div className="ring-wrap" title={`${liveState.power.battery_percent}%`}>
                 <svg width="20" height="20" viewBox="0 0 20 20">
+                  <circle className="ring-track" cx="10" cy="10" r={ringR} fill="none" strokeWidth="2.2" />
                   <circle
+                    className={`ring-value ${liveState.power.is_charging ? "charging" : ""}`}
                     cx="10"
                     cy="10"
                     r={ringR}
                     fill="none"
-                    stroke="rgba(34, 211, 238, 0.22)"
-                    strokeWidth="2.2"
-                  />
-                  <circle
-                    cx="10"
-                    cy="10"
-                    r={ringR}
-                    fill="none"
-                    stroke={liveState.power.is_charging ? "#10b981" : "var(--accent-cyan)"}
                     strokeWidth="2.2"
                     strokeLinecap="round"
                     strokeDasharray={ringCirc}
@@ -787,7 +873,7 @@ export function App() {
                   />
                 </svg>
               </div>
-              <ChevronDown size={13} color="var(--text-secondary)" />
+              {!vertical && <ChevronDown size={13} />}
             </div>
           </>
         ) : (
@@ -799,12 +885,12 @@ export function App() {
                     key={t}
                     className={`island-tab-btn ${activeTab === t ? "active" : ""}`}
                     onClick={() => setActiveTab(t)}
+                    title={tabMeta[t].label}
                   >
-                    {tabMeta[t].icon} {tabMeta[t].label}
+                    {tabMeta[t].icon} <span className="tab-lbl">{tabMeta[t].label}</span>
                   </button>
                 ))}
               </div>
-
               <div style={{ display: "flex", alignItems: "center", gap: 3 }}>
                 <button
                   className="island-tab-btn"
@@ -815,11 +901,8 @@ export function App() {
                   <Settings size={12} />
                 </button>
                 <button
-                  className="island-tab-btn"
-                  style={{
-                    padding: "4px 6px",
-                    color: pinnedOpen ? "var(--accent-cyan)" : undefined,
-                  }}
+                  className={`island-tab-btn ${pinnedOpen ? "active" : ""}`}
+                  style={{ padding: "4px 6px" }}
                   onClick={() => setPinnedOpen((p) => !p)}
                   title={pinnedOpen ? "Desfijar isla" : "Mantener isla abierta"}
                 >
@@ -841,90 +924,95 @@ export function App() {
 
             <div className="island-content" key={activeTab}>
               {activeTab === "media" && (
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    justifyContent: "space-between",
-                    height: "100%",
-                  }}
-                >
+                <>
                   <div className="island-media-row">
                     <div className="island-art">
-                      <Music size={22} color="var(--accent-cyan)" />
+                      {thumb && media.has_session ? <img src={thumb} alt="" /> : <Music size={26} />}
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div
-                        style={{
-                          fontSize: 14.5,
-                          fontWeight: 700,
-                          whiteSpace: "nowrap",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                        }}
+                        style={{ fontSize: 15, fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
                       >
-                        {liveState.media.has_session
-                          ? liveState.media.title
-                          : "Sin reproducción activa"}
+                        {media.has_session ? media.title : "Sin reproducción activa"}
                       </div>
-                      <div className="muted" style={{ fontSize: 12 }}>
-                        {liveState.media.has_session
-                          ? `${liveState.media.artist} · ${liveState.media.source_app}`
-                          : "Reproduce música o video en Windows"}
+                      <div className="muted" style={{ fontSize: 12, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {media.has_session ? media.artist : "Reproduce música o video en Windows"}
                       </div>
-                    </div>
-                    <div
-                      className={`eq-bars ${liveState.media.is_playing ? "playing" : "paused"}`}
-                      style={{ height: 18 }}
-                    >
-                      <span className="eq-bar" />
-                      <span className="eq-bar" />
-                      <span className="eq-bar" />
-                      <span className="eq-bar" />
+                      {media.has_session && (
+                        <span className="source-badge">
+                          <span className={`eq-bars ${media.is_playing ? "playing" : "paused"}`} style={{ height: 10 }}>
+                            <span className="eq-bar" />
+                            <span className="eq-bar" />
+                            <span className="eq-bar" />
+                          </span>
+                          {media.is_playing ? "Reproduciendo en" : "En pausa en"} {media.source_label}
+                        </span>
+                      )}
                     </div>
                   </div>
 
-                  <div className="island-media-controls">
-                    <button
-                      className="media-ctrl-btn"
-                      onClick={() => handleMediaAction("prev")}
-                      title="Anterior"
-                    >
-                      <SkipBack size={15} />
-                    </button>
-                    <button
-                      className="media-ctrl-btn primary"
-                      onClick={() => handleMediaAction("play_pause")}
-                      title="Reproducir / Pausar"
-                    >
-                      {liveState.media.is_playing ? <Pause size={17} /> : <Play size={17} />}
-                    </button>
-                    <button
-                      className="media-ctrl-btn"
-                      onClick={() => handleMediaAction("next")}
-                      title="Siguiente"
-                    >
-                      <SkipForward size={15} />
-                    </button>
+                  <div className="seek-row">
+                    <span>{fmtTime(seekValue)}</span>
+                    <input
+                      className="seek-slider"
+                      type="range"
+                      min={0}
+                      max={Math.max(1, Math.floor(media.duration_sec))}
+                      step={1}
+                      value={Math.floor(seekValue)}
+                      disabled={!media.has_session || !media.can_seek || media.duration_sec <= 0}
+                      style={{ "--pct": `${seekPct}%` } as CSSProperties}
+                      onChange={(e) => setSeekDraft(Number(e.target.value))}
+                      onPointerUp={() => commitSeek(seekDraft)}
+                      onKeyUp={() => commitSeek(seekDraft)}
+                    />
+                    <span>{media.duration_sec > 0 ? fmtTime(media.duration_sec) : "--:--"}</span>
+                    <input
+                      className="jump-input"
+                      placeholder="mm:ss"
+                      value={jumpText}
+                      disabled={!media.has_session || !media.can_seek}
+                      onChange={(e) => setJumpText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") handleJump();
+                      }}
+                      title="Ir a un minuto exacto (mm:ss) y pulsa Enter"
+                    />
                   </div>
-                </div>
+
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <div className="island-media-controls" style={{ flex: 1 }}>
+                      <button className="media-ctrl-btn" onClick={() => handleMediaAction("prev")} title="Anterior">
+                        <SkipBack size={15} />
+                      </button>
+                      <button className="media-ctrl-btn primary" onClick={() => handleMediaAction("play_pause")} title="Reproducir / Pausar">
+                        {media.is_playing ? <Pause size={17} /> : <Play size={17} />}
+                      </button>
+                      <button className="media-ctrl-btn" onClick={() => handleMediaAction("next")} title="Siguiente">
+                        <SkipForward size={15} />
+                      </button>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <Volume2 size={14} />
+                      <input
+                        className="vol-slider"
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.02}
+                        value={volume}
+                        style={{ "--pct": `${volume * 100}%` } as CSSProperties}
+                        onChange={(e) => handleVolume(Number(e.target.value))}
+                        title="Volumen del sistema"
+                      />
+                    </div>
+                  </div>
+                </>
               )}
 
               {activeTab === "dropzone" && (
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 10,
-                    height: "100%",
-                    justifyContent: "space-between",
-                  }}
-                >
-                  <div
-                    className="dropzone-box"
-                    style={{ padding: "14px 12px" }}
-                    onClick={handlePickDropzoneFiles}
-                  >
+                <div style={{ display: "flex", flexDirection: "column", gap: 10, height: "100%", justifyContent: "space-between" }}>
+                  <div className="dropzone-box" style={{ padding: "18px 12px" }} onClick={handlePickDropzoneFiles}>
                     <div style={{ fontWeight: 650, fontSize: 13 }}>
                       {droppedFiles.length > 0
                         ? `${droppedFiles.length} archivo(s) listos en Dropzone`
@@ -934,28 +1022,15 @@ export function App() {
                       Convierte offline o renombra en lote
                     </div>
                   </div>
-
                   <div style={{ display: "flex", gap: 8 }}>
-                    <button
-                      className="btn-primary"
-                      style={{ flex: 1 }}
-                      onClick={() => openModuleInCenter("converter")}
-                    >
+                    <button className="btn-primary" style={{ flex: 1 }} onClick={() => openModuleInCenter("converter")}>
                       <FileType size={14} /> Convertir Offline
                     </button>
-                    <button
-                      className="btn-primary"
-                      style={{ flex: 1 }}
-                      onClick={() => openModuleInCenter("files")}
-                    >
+                    <button className="btn-primary" style={{ flex: 1 }} onClick={() => openModuleInCenter("files")}>
                       <FolderKanban size={14} /> Renombrar / Disco
                     </button>
                     {droppedFiles.length > 0 && (
-                      <button
-                        className="btn-ghost"
-                        onClick={() => setDroppedFiles([])}
-                        title="Vaciar lista"
-                      >
+                      <button className="btn-ghost" onClick={() => setDroppedFiles([])} title="Vaciar lista">
                         <Trash2 size={14} />
                       </button>
                     )}
@@ -964,65 +1039,37 @@ export function App() {
               )}
 
               {activeTab === "system" && (
-                <div
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                    height: "100%",
-                    justifyContent: "space-between",
-                  }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 6,
-                    }}
-                  >
+                <div style={{ display: "flex", flexDirection: "column", gap: 9, height: "100%", justifyContent: "space-between" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
                     <span className="pill pill-cyan">
-                      CPU {snapshot.cpu_percent.toFixed(0)}% · RAM {snapshot.ram_used_gb}/
-                      {snapshot.ram_total_gb} GB
+                      CPU {snapshot.cpu_percent.toFixed(0)}% · RAM {snapshot.ram_used_gb}/{snapshot.ram_total_gb} GB
                     </span>
                     <span className="pill">
-                      <BatteryCharging size={12} color="#10b981" />{" "}
-                      {liveState.power.battery_percent}%
+                      <BatteryCharging size={12} /> {liveState.power.battery_percent}%
                     </span>
+                    {btBatteries.map((b) => (
+                      <span key={b.name} className="pill" title="Batería del dispositivo Bluetooth">
+                        <Bluetooth size={12} /> {b.name} {b.percent}%
+                      </span>
+                    ))}
                   </div>
-
-                  {purgeToast ? (
-                    <div className="pill pill-cyan" style={{ justifyContent: "center" }}>
-                      {purgeToast}
-                    </div>
-                  ) : (
-                    <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
-                      {PROFILES.map((p) => (
-                        <button
-                          key={p.id}
-                          className={`profile-tile ${activeProfile === p.id ? "active" : ""}`}
-                          style={{ padding: "8px 8px" }}
-                          onClick={() => handleSelectProfile(p.id)}
-                        >
-                          <div style={{ fontSize: 12, fontWeight: 650 }}>{p.label}</div>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <button
-                      className="btn-primary"
-                      style={{ fontSize: 11, padding: "5px 10px" }}
-                      onClick={handleQuickPurgeRam}
-                    >
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
+                    {PROFILES.map((p) => (
+                      <button
+                        key={p.id}
+                        className={`profile-tile ${activeProfile === p.id ? "active" : ""}`}
+                        style={{ padding: "8px 8px" }}
+                        onClick={() => handleSelectProfile(p.id)}
+                      >
+                        <div style={{ fontSize: 12, fontWeight: 650 }}>{p.label}</div>
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button className="btn-primary" style={{ fontSize: 11, padding: "5px 10px" }} onClick={handleQuickPurgeRam}>
                       <MemoryStick size={12} /> Depurar RAM
                     </button>
-                    <button
-                      className="btn-ghost"
-                      style={{ fontSize: 11, padding: "5px 9px" }}
-                      onClick={() => openModuleInCenter("settings")}
-                    >
+                    <button className="btn-ghost" style={{ fontSize: 11, padding: "5px 9px" }} onClick={() => openModuleInCenter("settings")}>
                       <Settings size={12} /> Config
                     </button>
                     <button
@@ -1037,73 +1084,110 @@ export function App() {
               )}
 
               {activeTab === "calendar" && (
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "1.15fr 1fr",
-                    gap: 14,
-                    alignItems: "center",
-                    height: "100%",
-                  }}
-                >
+                <div className="agenda-grid">
                   <div>
-                    <div
-                      style={{
-                        fontSize: 12,
-                        fontWeight: 700,
-                        color: "var(--accent-cyan)",
-                        marginBottom: 4,
-                        textTransform: "capitalize",
-                      }}
-                    >
-                      {now.toLocaleDateString("es-ES", { month: "long", year: "numeric" })}
+                    <div className="cal-head">
+                      <button
+                        className="island-tab-btn"
+                        style={{ padding: "2px 6px" }}
+                        onClick={() => setViewMonth(new Date(viewMonth.getFullYear(), viewMonth.getMonth() - 1, 1))}
+                      >
+                        <ChevronLeft size={13} />
+                      </button>
+                      <span>{viewMonth.toLocaleDateString("es-ES", { month: "long", year: "numeric" })}</span>
+                      <button
+                        className="island-tab-btn"
+                        style={{ padding: "2px 6px" }}
+                        onClick={() => setViewMonth(new Date(viewMonth.getFullYear(), viewMonth.getMonth() + 1, 1))}
+                      >
+                        <ChevronRight size={13} />
+                      </button>
                     </div>
                     <div className="mini-cal-grid">
-                      {["L", "M", "X", "J", "V", "S", "D"].map((d) => (
+                      {WEEK_DAYS.map((d) => (
                         <span key={d} className="muted" style={{ fontSize: 10 }}>
                           {d}
                         </span>
                       ))}
-                      {calendarDays.map((day, idx) => (
-                        <span
-                          key={idx}
-                          className={`mini-cal-day ${day === now.getDate() ? "today" : ""}`}
-                        >
-                          {day ?? ""}
-                        </span>
-                      ))}
+                      {monthCells.map((day, idx) => {
+                        if (day === null) return <span key={`e-${idx}`} />;
+                        const dateStr = ymd(new Date(viewMonth.getFullYear(), viewMonth.getMonth(), day));
+                        const classes = [
+                          "mini-cal-day",
+                          dateStr === ymd(now) ? "today" : "",
+                          dateStr === selectedDate ? "selected" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ");
+                        return (
+                          <button key={dateStr} className={classes} onClick={() => setSelectedDate(dateStr)}>
+                            {day}
+                            {pendingByDate.has(dateStr) && <span className="dot" />}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 
-                  <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                    <div
-                      style={{
-                        fontSize: 12,
-                        fontWeight: 650,
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                      }}
-                    >
-                      <Eye size={13} color="var(--accent-cyan)" /> Regla 20-20-20
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, minHeight: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <span style={{ fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", gap: 5 }}>
+                        <Bell size={12} /> {selectedDate.split("-").reverse().join("/")}
+                      </span>
+                      <span className="pill" style={{ padding: "2px 8px", fontSize: 10.5 }} title="Regla 20-20-20">
+                        <Eye size={11} /> {pad2(ergoMins)}:{pad2(ergoSecs)}
+                        <button
+                          className="island-tab-btn"
+                          style={{ padding: "0 3px" }}
+                          onClick={() => setSecondsUntilBreak(WORK_CYCLE_SEC)}
+                          title="Reiniciar 20-20-20"
+                        >
+                          <RotateCcw size={10} />
+                        </button>
+                        <button
+                          className="island-tab-btn"
+                          style={{ padding: "0 3px" }}
+                          onClick={() => openModuleInCenter("ergo_break")}
+                          title="Descansar 20 s ahora"
+                        >
+                          <Play size={10} />
+                        </button>
+                      </span>
                     </div>
-                    <div className="hero-time" style={{ fontSize: "1.65rem" }}>
-                      {String(ergoMins).padStart(2, "0")}:{String(ergoSecs).padStart(2, "0")}
+
+                    <div className="reminder-list">
+                      {dayReminders.length === 0 && (
+                        <div className="muted" style={{ fontSize: 11.5 }}>
+                          Sin recordatorios este día. Añade uno abajo.
+                        </div>
+                      )}
+                      {dayReminders.map((r) => (
+                        <div key={r.id} className={`reminder-item ${r.done ? "done" : ""}`}>
+                          <button className="island-tab-btn" style={{ padding: "2px 4px" }} onClick={() => toggleReminder(r.id)} title="Completar">
+                            <Check size={12} />
+                          </button>
+                          <span className="reminder-time">{r.time}</span>
+                          <span className="reminder-title">{r.title}</span>
+                          <button className="island-tab-btn" style={{ padding: "2px 4px" }} onClick={() => deleteReminder(r.id)} title="Eliminar">
+                            <X size={12} />
+                          </button>
+                        </div>
+                      ))}
                     </div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        className="btn-primary"
-                        style={{ padding: "5px 9px", fontSize: 11 }}
-                        onClick={() => openModuleInCenter("ergo_break")}
-                      >
-                        Descansar 20s
-                      </button>
-                      <button
-                        className="btn-ghost"
-                        style={{ padding: "5px 8px", fontSize: 11 }}
-                        onClick={() => setSecondsUntilBreak(WORK_CYCLE_SEC)}
-                      >
-                        <RotateCcw size={11} />
+
+                    <div className="reminder-form">
+                      <input type="time" value={remTime} onChange={(e) => setRemTime(e.target.value)} />
+                      <input
+                        type="text"
+                        placeholder="Nuevo recordatorio…"
+                        value={remTitle}
+                        onChange={(e) => setRemTitle(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") addReminder();
+                        }}
+                      />
+                      <button className="btn-primary" style={{ padding: "5px 9px" }} onClick={addReminder} title="Añadir">
+                        <Plus size={13} />
                       </button>
                     </div>
                   </div>
@@ -1112,62 +1196,43 @@ export function App() {
 
               {activeTab === "apps" && (
                 <div className="island-apps-grid">
-                  <button
-                    className="island-app-tile"
-                    onClick={() => openModuleInCenter("launcher")}
-                  >
-                    <Command size={16} color="var(--accent-cyan)" />
+                  <button className="island-app-tile" onClick={() => openModuleInCenter("launcher")}>
+                    <Command size={16} />
                     <span>Alt+Espacio</span>
                   </button>
-                  <button
-                    className="island-app-tile"
-                    onClick={() => openModuleInCenter("clipboard")}
-                  >
-                    <Clipboard size={16} color="var(--accent-cyan)" />
+                  <button className="island-app-tile" onClick={() => openModuleInCenter("clipboard")}>
+                    <Clipboard size={16} />
                     <span>Portapapeles</span>
                   </button>
-                  <button
-                    className="island-app-tile"
-                    onClick={() => openModuleInCenter("monitor")}
-                  >
-                    <Activity size={16} color="var(--accent-teal)" />
+                  <button className="island-app-tile" onClick={() => openModuleInCenter("monitor")}>
+                    <Activity size={16} />
                     <span>Monitor/RAM</span>
                   </button>
-                  <button
-                    className="island-app-tile"
-                    onClick={() => openModuleInCenter("converter")}
-                  >
-                    <FileType size={16} color="var(--accent-cyan)" />
+                  <button className="island-app-tile" onClick={() => openModuleInCenter("converter")}>
+                    <FileType size={16} />
                     <span>Convertidor</span>
                   </button>
                   <button className="island-app-tile" onClick={() => openModuleInCenter("files")}>
-                    <FolderKanban size={16} color="var(--accent-teal)" />
+                    <FolderKanban size={16} />
                     <span>Descargas</span>
                   </button>
-                  <button
-                    className="island-app-tile"
-                    onClick={() => openModuleInCenter("ergonomics")}
-                  >
-                    <Sliders size={16} color="var(--accent-cyan)" />
+                  <button className="island-app-tile" onClick={() => openModuleInCenter("ergonomics")}>
+                    <Sliders size={16} />
                     <span>Layouts</span>
                   </button>
-                  <button
-                    className="island-app-tile"
-                    onClick={() => api.launchAppTarget("explorer").catch(() => {})}
-                  >
-                    <Folder size={16} color="var(--accent-cyan)" />
+                  <button className="island-app-tile" onClick={() => api.launchAppTarget("explorer").catch(() => {})}>
+                    <Folder size={16} />
                     <span>Explorador</span>
                   </button>
-                  <button
-                    className="island-app-tile"
-                    onClick={() => api.launchAppTarget("terminal").catch(() => {})}
-                  >
-                    <Terminal size={16} color="var(--accent-cyan)" />
+                  <button className="island-app-tile" onClick={() => api.launchAppTarget("terminal").catch(() => {})}>
+                    <Terminal size={16} />
                     <span>Terminal</span>
                   </button>
                 </div>
               )}
             </div>
+
+            {toast && <div className="island-toast">{toast}</div>}
           </>
         )}
       </div>

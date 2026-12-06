@@ -124,6 +124,19 @@ mod platform {
         }
     }
 
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        unsafe {
+            let mut p = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut p) != 0 {
+                Some((p.x, p.y))
+            } else {
+                None
+            }
+        }
+    }
+
     pub fn is_taskbar_hidden() -> bool {
         TASKBAR_HIDDEN_BY_US.load(Ordering::SeqCst)
     }
@@ -352,6 +365,9 @@ mod platform {
         true
     }
     pub fn restore_taskbar_if_hidden() {}
+    pub fn cursor_position() -> Option<(i32, i32)> {
+        None
+    }
     pub fn is_taskbar_hidden() -> bool {
         false
     }
@@ -376,7 +392,7 @@ mod platform {
 }
 
 pub use platform::{
-    capture_windows, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
+    capture_windows, cursor_position, detect_fullscreen_or_game, hide_taskbar, is_fast_boot_enabled,
     is_taskbar_hidden, launch_system_target, restore_taskbar, restore_taskbar_if_hidden,
     restore_windows, set_fast_boot,
 };

@@ -12,12 +12,15 @@ use files_ops::{
     analyze_disk_space, apply_batch_rename, apply_downloads_organize, preview_batch_rename,
     preview_downloads_organize, BatchRenameRule, DiskAnalysis, OrganizePlan, RenamePreviewItem,
 };
-use island_info::{get_island_live_state, send_media_control, IslandLiveState};
+use island_info::{
+    get_island_live_state, get_system_volume, read_bluetooth_batteries, read_media_thumbnail,
+    seek_media, send_media_control, set_system_volume, BluetoothBattery, IslandLiveState,
+};
 use launcher::{query_launcher, LauncherResult};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use sys_monitor::{
@@ -47,19 +50,36 @@ struct SpotlightOpenPayload {
     dropped_files: Vec<String>,
 }
 
+static ISLAND_EDGE: AtomicU8 = AtomicU8::new(0); // 0 top, 1 bottom, 2 left, 3 right
+static FS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 #[tauri::command]
-fn set_island_geometry(mode: String, app: AppHandle) -> Result<(), String> {
+fn set_island_geometry(mode: String, edge: String, app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
-        position_island_window(&win, &mode)?;
+        position_island_window(&win, &mode, &edge)?;
     }
     Ok(())
 }
 
-fn position_island_window(window: &WebviewWindow, mode: &str) -> Result<(), String> {
-    let (logical_w, logical_h, top_offset_logical) = match mode {
-        "expanded" => (560.0_f64, 248.0_f64, 0.0_f64),
-        _ => (320.0_f64, 40.0_f64, 0.0_f64),
+fn island_dims(mode: &str, edge: &str) -> (f64, f64) {
+    let vertical = edge == "left" || edge == "right";
+    match (mode, vertical) {
+        ("expanded", false) => (580.0, 330.0),
+        ("expanded", true) => (470.0, 430.0),
+        (_, false) => (320.0, 40.0),
+        (_, true) => (44.0, 210.0),
+    }
+}
+
+fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Result<(), String> {
+    let edge_id = match edge {
+        "bottom" => 1,
+        "left" => 2,
+        "right" => 3,
+        _ => 0,
     };
+    ISLAND_EDGE.store(edge_id, Ordering::SeqCst);
+    let (logical_w, logical_h) = island_dims(mode, edge);
 
     let monitor = window
         .current_monitor()
@@ -75,14 +95,48 @@ fn position_island_window(window: &WebviewWindow, mode: &str) -> Result<(), Stri
         let mon_pos = mon.position();
         let mon_size = mon.size();
         let phys_w = (logical_w * scale).round() as i32;
-        let x = mon_pos.x + ((mon_size.width as i32 - phys_w) / 2);
-        let y = mon_pos.y + (top_offset_logical * scale).round() as i32;
+        let phys_h = (logical_h * scale).round() as i32;
+        let mw = mon_size.width as i32;
+        let mh = mon_size.height as i32;
+        let cx = mon_pos.x + (mw - phys_w) / 2;
+        let cy = mon_pos.y + (mh - phys_h) / 2;
+        let (x, y) = match edge_id {
+            1 => (cx, mon_pos.y + mh - phys_h),
+            2 => (mon_pos.x, cy),
+            3 => (mon_pos.x + mw - phys_w, cy),
+            _ => (cx, mon_pos.y),
+        };
         window
             .set_position(PhysicalPosition::new(x, y))
             .map_err(|e| e.to_string())?;
     }
 
     Ok(())
+}
+
+#[tauri::command]
+fn seek_media_position(seconds: f64) -> Result<(), String> {
+    seek_media(seconds)
+}
+
+#[tauri::command]
+fn get_media_thumbnail() -> Option<String> {
+    read_media_thumbnail()
+}
+
+#[tauri::command]
+fn get_system_volume_level() -> Result<f32, String> {
+    get_system_volume()
+}
+
+#[tauri::command]
+fn set_system_volume_level(level: f32) -> Result<(), String> {
+    set_system_volume(level)
+}
+
+#[tauri::command]
+fn get_bluetooth_batteries() -> Vec<BluetoothBattery> {
+    read_bluetooth_batteries()
 }
 
 #[tauri::command]
@@ -440,7 +494,7 @@ pub fn run() {
         .setup(move |app| {
             // Position floating Dynamic Island at top-center of primary monitor
             if let Some(win) = app.get_webview_window("main") {
-                let _ = position_island_window(&win, "compact");
+                let _ = position_island_window(&win, "compact", "top");
             }
 
             // Safely hide native Windows 11 taskbar (reversible)
@@ -458,6 +512,14 @@ pub fn run() {
                     let fullscreen_busy = detect_fullscreen_or_game();
                     if fullscreen_busy != was_paused {
                         was_paused = fullscreen_busy;
+                        FS_ACTIVE.store(fullscreen_busy, Ordering::SeqCst);
+                        if let Some(w) = handle.get_webview_window("main") {
+                            if fullscreen_busy {
+                                let _ = w.hide();
+                            } else {
+                                let _ = w.show();
+                            }
+                        }
                         let _ = handle.emit("aether://power-mode", fullscreen_busy);
                     }
 
@@ -473,9 +535,73 @@ pub fn run() {
                 }
             });
 
+            // Smart auto-hide: while a fullscreen app/game is active, the Island stays hidden
+            // and only peeks out when the cursor touches its configured screen edge.
+            let peek_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let mut peeking = false;
+                let mut last_inside = std::time::Instant::now();
+                loop {
+                    if !FS_ACTIVE.load(Ordering::SeqCst) {
+                        peeking = false;
+                        std::thread::sleep(Duration::from_millis(1000));
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                    let Some((cx, cy)) = win_shell::cursor_position() else {
+                        continue;
+                    };
+                    let Some(win) = peek_handle.get_webview_window("main") else {
+                        continue;
+                    };
+                    let Some(mon) = win.primary_monitor().ok().flatten() else {
+                        continue;
+                    };
+                    let mp = mon.position();
+                    let ms = mon.size();
+                    let (mx, my) = (mp.x, mp.y);
+                    let (mw, mh) = (ms.width as i32, ms.height as i32);
+                    let band = 2;
+                    let at_edge = match ISLAND_EDGE.load(Ordering::SeqCst) {
+                        1 => cy >= my + mh - band && (cx - (mx + mw / 2)).abs() < 360,
+                        2 => cx <= mx + band && (cy - (my + mh / 2)).abs() < 240,
+                        3 => cx >= mx + mw - band && (cy - (my + mh / 2)).abs() < 240,
+                        _ => cy <= my + band && (cx - (mx + mw / 2)).abs() < 360,
+                    };
+                    if !peeking {
+                        if at_edge {
+                            let _ = win.show();
+                            peeking = true;
+                            last_inside = std::time::Instant::now();
+                        }
+                    } else {
+                        let inside = match (win.outer_position(), win.outer_size()) {
+                            (Ok(p), Ok(s)) => {
+                                cx >= p.x - 20
+                                    && cx <= p.x + s.width as i32 + 20
+                                    && cy >= p.y - 20
+                                    && cy <= p.y + s.height as i32 + 20
+                            }
+                            _ => false,
+                        };
+                        if inside || at_edge {
+                            last_inside = std::time::Instant::now();
+                        } else if last_inside.elapsed() > Duration::from_millis(1500) {
+                            let _ = win.hide();
+                            peeking = false;
+                        }
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            seek_media_position,
+            get_media_thumbnail,
+            get_system_volume_level,
+            set_system_volume_level,
+            get_bluetooth_batteries,
             set_island_geometry,
             open_spotlight_module,
             close_spotlight,
