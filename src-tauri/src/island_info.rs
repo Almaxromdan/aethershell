@@ -48,6 +48,9 @@ pub struct CachedIslandData {
 
 pub type SharedIslandCache = Arc<RwLock<CachedIslandData>>;
 
+#[cfg(windows)]
+static GLOBAL_CACHE: std::sync::OnceLock<SharedIslandCache> = std::sync::OnceLock::new();
+
 pub fn new_island_cache() -> SharedIslandCache {
     Arc::new(RwLock::new(CachedIslandData {
         live: Some(IslandLiveState {
@@ -65,6 +68,9 @@ pub fn new_island_cache() -> SharedIslandCache {
 }
 
 pub fn spawn_island_background_worker(cache: SharedIslandCache, low_power: Arc<AtomicBool>) {
+    #[cfg(windows)]
+    let _ = GLOBAL_CACHE.set(cache.clone());
+
     let _ = std::thread::Builder::new()
         .name("aether-mta-media".into())
         .spawn(move || {
@@ -314,6 +320,7 @@ fn score_media_window_title(title: &str) -> u8 {
 }
 
 /// Picks the most likely media-playing window title from visible windows of a process.
+#[cfg(test)]
 pub fn pick_best_browser_window_title(titles: &[String]) -> Option<String> {
     let mut best: Option<(u8, &str)> = None;
     for raw in titles {
@@ -334,6 +341,7 @@ pub fn pick_best_browser_window_title(titles: &[String]) -> Option<String> {
 
 /// Resolves a window title from an audio PID, falling back to process-name window enumeration
 /// when the WASAPI session belongs to a headless browser audio subprocess.
+#[cfg(test)]
 pub fn resolve_media_window_title<F>(
     direct_title: &str,
     proc_name: &str,
@@ -352,13 +360,146 @@ where
     pick_best_browser_window_title(&candidates).unwrap_or_default()
 }
 
-/// Maps a media control action string to the WScript.Shell `SendKeys([char]N)` code.
-pub fn sendkeys_char_for_action(action: &str) -> Option<u16> {
+pub fn is_browser_process(proc_name: &str) -> bool {
+    let stem = proc_name.trim().to_lowercase();
+    let stem = stem.trim_end_matches(".exe");
+    matches!(
+        stem,
+        "brave" | "chrome" | "msedge" | "opera" | "firefox" | "vivaldi" | "arc" | "chromium"
+    )
+}
+
+pub fn is_generic_player_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "spotify"
+                | "spotify free"
+                | "spotify premium"
+                | "vlc media player"
+                | "reproductor multimedia vlc"
+                | "apple music"
+                | "itunes"
+                | "tidal"
+                | "deezer"
+        )
+}
+
+pub fn build_media_from_window_title(
+    proc_name: &str,
+    win_title: &str,
+    peak: f32,
+    is_playing: bool,
+) -> MediaNowPlaying {
+    let source_label = friendly_source_name(proc_name);
+    let (cleaned_title, platform_hint) = clean_browser_media_title(win_title);
+    let title = if cleaned_title.is_empty() {
+        source_label.clone()
+    } else {
+        cleaned_title
+    };
+    let app_brand = if platform_hint.is_some() {
+        "youtube".into()
+    } else {
+        detect_app_brand(proc_name, win_title, "")
+    };
+    let final_source = if let Some(plat) = platform_hint {
+        format!("{plat} · {source_label}")
+    } else {
+        source_label.clone()
+    };
+    MediaNowPlaying {
+        has_session: true,
+        is_playing,
+        title,
+        artist: final_source.clone(),
+        source_app: clean_app_id(proc_name),
+        source_label: final_source,
+        app_brand,
+        position_sec: 0.0,
+        duration_sec: 0.0,
+        can_seek: false,
+        audio_peak: peak.clamp(0.0, 1.0),
+    }
+}
+
+/// Updates a remembered paused `MediaNowPlaying` from the window's current title,
+/// preserving the previous track if the player shows a generic title (e.g. "Spotify Premium")
+/// or if a browser switched to a non-media tab.
+pub fn apply_paused_window_title(
+    media: &mut MediaNowPlaying,
+    proc_name: &str,
+    raw_window_title: &mut String,
+    cur_title: &str,
+) {
+    let trimmed = cur_title.trim();
+    if trimmed.is_empty() || is_generic_player_title(trimmed) {
+        return;
+    }
+    if is_browser_process(proc_name) && score_media_window_title(trimmed) < 2 {
+        return;
+    }
+    *raw_window_title = trimmed.to_string();
+    let updated = build_media_from_window_title(proc_name, trimmed, 0.0, media.is_playing);
+    media.title = updated.title;
+    media.artist = updated.artist;
+    media.source_label = updated.source_label;
+    media.app_brand = updated.app_brand;
+}
+
+/// Returns the Win32 virtual-key sequence to send to a focused media target window.
+pub fn shortcut_keys_for_target(proc_name: &str, live_title: &str, action: &str) -> Vec<u16> {
+    const VK_SHIFT: u16 = 0x10;
+    const VK_CONTROL: u16 = 0x11;
+    const VK_SPACE: u16 = 0x20;
+    const VK_LEFT: u16 = 0x25;
+    const VK_RIGHT: u16 = 0x27;
+    const VK_K: u16 = 0x4B;
+    const VK_N: u16 = 0x4E;
+    const VK_P: u16 = 0x50;
+
+    if is_browser_process(proc_name) {
+        let lower = live_title.to_lowercase();
+        if lower.contains(" - youtube music") {
+            return match action {
+                "play_pause" => vec![VK_SPACE],
+                "next" => vec![VK_SHIFT, VK_N],
+                "prev" => vec![VK_SHIFT, VK_P],
+                _ => Vec::new(),
+            };
+        }
+        if lower.contains(" - youtube") {
+            return match action {
+                "play_pause" => vec![VK_K],
+                "next" => vec![VK_SHIFT, VK_N],
+                "prev" => vec![VK_SHIFT, VK_P],
+                _ => Vec::new(),
+            };
+        }
+        return match action {
+            "play_pause" => vec![VK_SPACE],
+            "next" => vec![VK_SHIFT, VK_RIGHT],
+            "prev" => vec![VK_SHIFT, VK_LEFT],
+            _ => Vec::new(),
+        };
+    }
+
+    let lower_proc = proc_name.trim().to_lowercase();
+    if lower_proc.contains("vlc") {
+        return match action {
+            "play_pause" => vec![VK_SPACE],
+            "next" => vec![VK_N],
+            "prev" => vec![VK_P],
+            _ => Vec::new(),
+        };
+    }
+
     match action {
-        "play_pause" => Some(179), // 0xB3 = VK_MEDIA_PLAY_PAUSE
-        "next" => Some(176),       // 0xB0 = VK_MEDIA_NEXT_TRACK
-        "prev" => Some(177),       // 0xB1 = VK_MEDIA_PREV_TRACK
-        _ => None,
+        "play_pause" => vec![VK_SPACE],
+        "next" => vec![VK_CONTROL, VK_RIGHT],
+        "prev" => vec![VK_CONTROL, VK_LEFT],
+        _ => Vec::new(),
     }
 }
 
@@ -451,9 +592,36 @@ mod platform {
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        keybd_event, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+        keybd_event, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_MEDIA_NEXT_TRACK,
+        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
     };
+
+    struct RememberedMedia {
+        media: MediaNowPlaying,
+        hwnd: isize,
+        proc_name: String,
+        raw_window_title: String,
+        optimistic_playing: Option<bool>,
+        grace_until: Option<std::time::Instant>,
+    }
+
+    static REMEMBERED_MEDIA: std::sync::OnceLock<std::sync::Mutex<Option<RememberedMedia>>> =
+        std::sync::OnceLock::new();
+
+    fn remembered_media_lock() -> &'static std::sync::Mutex<Option<RememberedMedia>> {
+        REMEMBERED_MEDIA.get_or_init(|| std::sync::Mutex::new(None))
+    }
+
+    fn write_live_media_to_global_cache(media: MediaNowPlaying) {
+        if let Some(cache) = GLOBAL_CACHE.get() {
+            if let Ok(mut guard) = cache.write() {
+                if let Some(ref mut live) = guard.live {
+                    live.media = media;
+                }
+            }
+        }
+    }
 
     static SMTC_COOLDOWN_UNTIL: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
@@ -698,9 +866,42 @@ mod platform {
         }
     }
 
-    /// Enumerates visible top-level window titles (in Z-order) belonging to processes
-    /// whose executable filename matches `target_proc_name` (case-insensitive).
-    fn find_window_titles_by_process_name(target_proc_name: &str) -> Vec<String> {
+    fn is_window_valid(hwnd: isize) -> bool {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+        hwnd != 0 && unsafe { IsWindow(hwnd as HWND) != 0 }
+    }
+
+    fn get_hwnd_title(hwnd: isize) -> String {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+        if hwnd == 0 {
+            return String::new();
+        }
+        unsafe {
+            let h = hwnd as HWND;
+            let len = GetWindowTextLengthW(h);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32);
+            if copied > 0 {
+                String::from_utf16_lossy(&buf[..copied as usize])
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    /// Enumerates visible top-level `(hwnd, title)` pairs (in Z-order), optionally filtered
+    /// by process executable filename (`target_proc_name`) or PID (`target_pid`).
+    fn enum_visible_windows(
+        target_proc_name: Option<&str>,
+        target_pid: Option<u32>,
+    ) -> Vec<(isize, String, String)> {
         use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, TRUE};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -711,8 +912,9 @@ mod platform {
         };
 
         struct SearchCtx {
-            target_lower: String,
-            titles: Vec<String>,
+            target_proc_lower: Option<String>,
+            target_pid: Option<u32>,
+            items: Vec<(isize, String, String)>,
         }
 
         unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -727,6 +929,12 @@ mod platform {
             GetWindowThreadProcessId(hwnd, &mut pid);
             if pid == 0 {
                 return TRUE;
+            }
+            let ctx = &mut *(lparam as *mut SearchCtx);
+            if let Some(wanted_pid) = ctx.target_pid {
+                if pid != wanted_pid {
+                    return TRUE;
+                }
             }
 
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -744,12 +952,15 @@ mod platform {
             let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
             let proc_name = std::path::Path::new(&full_path)
                 .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
+                .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-
-            let ctx = &mut *(lparam as *mut SearchCtx);
-            if proc_name != ctx.target_lower {
+            if proc_name.is_empty() {
                 return TRUE;
+            }
+            if let Some(ref wanted) = ctx.target_proc_lower {
+                if proc_name.to_lowercase() != *wanted {
+                    return TRUE;
+                }
             }
 
             let mut title_buf = vec![0u16; (len + 1) as usize];
@@ -758,118 +969,194 @@ mod platform {
                 let title = String::from_utf16_lossy(&title_buf[..copied as usize]);
                 let trimmed = title.trim();
                 if !trimmed.is_empty() {
-                    ctx.titles.push(trimmed.to_string());
+                    ctx.items
+                        .push((hwnd as isize, proc_name, trimmed.to_string()));
                 }
             }
             TRUE
         }
 
-        let target_lower = target_proc_name.trim().to_lowercase();
-        if target_lower.is_empty() {
-            return Vec::new();
-        }
         let mut ctx = SearchCtx {
-            target_lower,
-            titles: Vec::new(),
+            target_proc_lower: target_proc_name
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty()),
+            target_pid,
+            items: Vec::new(),
         };
         unsafe {
             EnumWindows(Some(cb), &mut ctx as *mut SearchCtx as LPARAM);
         }
-        ctx.titles
+        ctx.items
     }
 
-    /// Fallback when SMTC has no session: inspects active WASAPI audio sessions + window titles.
+    fn resolve_media_window_hwnd_and_title(pid: u32, proc_name: &str) -> (isize, String) {
+        if let Some((hwnd, _, title)) = enum_visible_windows(None, Some(pid)).into_iter().next() {
+            return (hwnd, title);
+        }
+        if proc_name.trim().is_empty() {
+            return (0, String::new());
+        }
+        let candidates = enum_visible_windows(Some(proc_name), None);
+        let mut best: Option<(u8, isize, String)> = None;
+        for (hwnd, _, title) in candidates {
+            let score = score_media_window_title(&title);
+            if best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+                best = Some((score, hwnd, title));
+                if score == 3 {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, h, t)| (h, t)).unwrap_or((0, String::new()))
+    }
+
+    fn find_best_media_window_for_proc(proc_name: &str) -> Option<(isize, String)> {
+        let candidates = enum_visible_windows(Some(proc_name), None);
+        let mut best: Option<(u8, isize, String)> = None;
+        for (hwnd, _, title) in candidates {
+            let score = score_media_window_title(&title);
+            if score >= 2 && best.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+                best = Some((score, hwnd, title));
+                if score == 3 {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, h, t)| (h, t))
+    }
+
+    fn find_fallback_media_window() -> Option<(isize, String, String)> {
+        let candidates = enum_visible_windows(None, None);
+        let mut best: Option<(u8, isize, String, String)> = None;
+        for (hwnd, proc_name, title) in candidates {
+            let proc_lower = proc_name.to_lowercase();
+            let dedicated = proc_lower.contains("spotify")
+                || proc_lower.contains("vlc")
+                || proc_lower.contains("tidal")
+                || proc_lower.contains("applemusic")
+                || proc_lower.contains("itunes")
+                || proc_lower.contains("aimp")
+                || proc_lower.contains("foobar");
+            let tscore = score_media_window_title(&title);
+            if tscore < 2 && !dedicated {
+                continue;
+            }
+            let rank = if tscore == 3 {
+                4
+            } else if dedicated {
+                3
+            } else {
+                2
+            };
+            if best.as_ref().map(|(r, _, _, _)| rank > *r).unwrap_or(true) {
+                best = Some((rank, hwnd, proc_name, title));
+            }
+        }
+        best.map(|(_, h, p, t)| (h, p, t))
+    }
+
+    /// Fallback when SMTC has no session: inspects active WASAPI audio sessions + window titles,
+    /// and retains the paused media session as long as its player/browser window still exists.
     pub fn fallback_active_audio_media() -> MediaNowPlaying {
         init_winrt_mta();
-        unsafe {
-            let Ok(enumerator): Result<IMMDeviceEnumerator, _> = CoCreateInstance(
+        let active_audio: Option<(u32, f32)> = unsafe {
+            let enumerator: Option<IMMDeviceEnumerator> = CoCreateInstance(
                 &MMDeviceEnumerator,
                 None::<&windows::core::IUnknown>,
                 CLSCTX_ALL,
-            ) else {
-                return empty_media();
-            };
-            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-                return empty_media();
-            };
-            let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None)
-            else {
-                return empty_media();
-            };
-            let Ok(list) = mgr.GetSessionEnumerator() else {
-                return empty_media();
-            };
-            let count = list.GetCount().unwrap_or(0);
-            let own_pid = std::process::id();
+            )
+            .ok();
+            enumerator
+                .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eMultimedia).ok())
+                .and_then(|d| d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).ok())
+                .and_then(|m| m.GetSessionEnumerator().ok())
+                .and_then(|list| {
+                    let count = list.GetCount().unwrap_or(0);
+                    let own_pid = std::process::id();
+                    let mut best_pid: Option<(u32, f32)> = None;
+                    for idx in 0..count {
+                        let Ok(ctrl) = list.GetSession(idx) else {
+                            continue;
+                        };
+                        if ctrl.GetState().ok() != Some(AudioSessionStateActive) {
+                            continue;
+                        }
+                        let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                            continue;
+                        };
+                        if ctrl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
+                            continue;
+                        }
+                        let pid = ctrl2.GetProcessId().unwrap_or(0);
+                        if pid == 0 || pid == own_pid {
+                            continue;
+                        }
+                        let peak = ctrl
+                            .cast::<IAudioMeterInformation>()
+                            .ok()
+                            .and_then(|m| m.GetPeakValue().ok())
+                            .unwrap_or(0.0);
+                        if peak > 0.0001 && best_pid.map(|(_, p)| peak > p).unwrap_or(true) {
+                            best_pid = Some((pid, peak));
+                        }
+                    }
+                    best_pid
+                })
+        };
 
-            let mut best_pid: Option<(u32, f32)> = None;
-            for idx in 0..count {
-                let Ok(ctrl) = list.GetSession(idx) else {
-                    continue;
-                };
-                let state = ctrl.GetState().ok();
-                if state != Some(AudioSessionStateActive) {
-                    continue;
+        if let Some((pid, peak)) = active_audio {
+            let (proc_name, _) = crate::win_shell::find_process_and_title_by_pid(pid);
+            let (hwnd, win_title) = resolve_media_window_hwnd_and_title(pid, &proc_name);
+            let mut media = build_media_from_window_title(&proc_name, &win_title, peak, true);
+            if let Ok(mut guard) = remembered_media_lock().lock() {
+                if let Some(ref rem) = *guard {
+                    let grace_active = rem
+                        .grace_until
+                        .map(|t| std::time::Instant::now() < t)
+                        .unwrap_or(false);
+                    if grace_active && rem.optimistic_playing == Some(false) {
+                        media.is_playing = false;
+                        media.audio_peak = 0.0;
+                        return media;
+                    }
                 }
-                let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
-                    continue;
-                };
-                if ctrl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
-                    continue;
-                }
-                let pid = ctrl2.GetProcessId().unwrap_or(0);
-                if pid == 0 || pid == own_pid {
-                    continue;
-                }
-                let peak = ctrl
-                    .cast::<IAudioMeterInformation>()
-                    .ok()
-                    .and_then(|m| m.GetPeakValue().ok())
-                    .unwrap_or(0.0);
-                if peak > 0.0001 && best_pid.map(|(_, p)| peak > p).unwrap_or(true) {
-                    best_pid = Some((pid, peak));
-                }
+                *guard = Some(RememberedMedia {
+                    media: media.clone(),
+                    hwnd,
+                    proc_name,
+                    raw_window_title: win_title,
+                    optimistic_playing: None,
+                    grace_until: None,
+                });
             }
+            return media;
+        }
 
-            if let Some((pid, peak)) = best_pid {
-                let (proc_name, direct_title) = crate::win_shell::find_process_and_title_by_pid(pid);
-                let win_title = resolve_media_window_title(
-                    &direct_title,
-                    &proc_name,
-                    find_window_titles_by_process_name,
-                );
-                let source_label = friendly_source_name(&proc_name);
-                let (cleaned_title, platform_hint) = clean_browser_media_title(&win_title);
-                let title = if cleaned_title.is_empty() {
-                    source_label.clone()
+        // No active audio: retain paused session while its player/browser window exists
+        if let Ok(mut guard) = remembered_media_lock().lock() {
+            if let Some(ref mut rem) = *guard {
+                if is_window_valid(rem.hwnd) {
+                    let cur_title = get_hwnd_title(rem.hwnd);
+                    apply_paused_window_title(
+                        &mut rem.media,
+                        &rem.proc_name,
+                        &mut rem.raw_window_title,
+                        &cur_title,
+                    );
+                    let grace_active = rem
+                        .grace_until
+                        .map(|t| std::time::Instant::now() < t)
+                        .unwrap_or(false);
+                    rem.media.is_playing = grace_active && rem.optimistic_playing == Some(true);
+                    rem.media.audio_peak = 0.0;
+                    rem.media.has_session = true;
+                    return rem.media.clone();
                 } else {
-                    cleaned_title
-                };
-                let app_brand = if platform_hint.is_some() {
-                    "youtube".into()
-                } else {
-                    detect_app_brand(&proc_name, &win_title, "")
-                };
-                let final_source = if let Some(plat) = platform_hint {
-                    format!("{plat} · {source_label}")
-                } else {
-                    source_label.clone()
-                };
-                return MediaNowPlaying {
-                    has_session: true,
-                    is_playing: true,
-                    title,
-                    artist: final_source.clone(),
-                    source_app: clean_app_id(&proc_name),
-                    source_label: final_source,
-                    app_brand,
-                    position_sec: 0.0,
-                    duration_sec: 0.0,
-                    can_seek: false,
-                    audio_peak: peak.clamp(0.0, 1.0),
-                };
+                    *guard = None;
+                }
             }
         }
+
         empty_media()
     }
 
@@ -916,11 +1203,128 @@ mod platform {
         }
     }
 
-    pub fn send_media_control(action: &str) -> Result<(), String> {
-        use std::os::windows::process::CommandExt;
+    fn focus_hwnd_for_shortcut(hwnd: isize) {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+            SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
 
-        let Some(ch) = sendkeys_char_for_action(action) else {
-            return Err(format!("Acción multimedia desconocida: {action}"));
+        let target = hwnd as HWND;
+        unsafe {
+            if IsIconic(target) != 0 {
+                ShowWindow(target, SW_RESTORE);
+            }
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            BringWindowToTop(target);
+            SetForegroundWindow(target);
+            if attached {
+                AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(80) {
+                if GetForegroundWindow() == target {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn send_key_combo(keys: &[u16]) {
+        if keys.is_empty() {
+            return;
+        }
+        unsafe {
+            let mut inputs = Vec::with_capacity(keys.len() * 2);
+            for &vk in keys {
+                let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: scan,
+                            dwFlags: 0,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            for &vk in keys.iter().rev() {
+                let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: scan,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
+
+    fn send_appcommand_to_hwnd(hwnd: isize, cmd: u32) -> bool {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_APPCOMMAND,
+        };
+        let mut result: usize = 0;
+        let lparam = ((cmd << 16) as u32) as isize;
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                hwnd as HWND,
+                WM_APPCOMMAND,
+                hwnd as usize,
+                lparam,
+                SMTO_ABORTIFHUNG,
+                150,
+                &mut result,
+            )
+        };
+        sent != 0 && result != 0
+    }
+
+    fn send_global_media_key(action: &str) {
+        let vk = match action {
+            "play_pause" => VK_MEDIA_PLAY_PAUSE,
+            "next" => VK_MEDIA_NEXT_TRACK,
+            "prev" => VK_MEDIA_PREV_TRACK,
+            _ => return,
+        };
+        unsafe {
+            keybd_event(vk as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+            keybd_event(vk as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+        }
+    }
+
+    pub fn send_media_control(action: &str) -> Result<(), String> {
+        let cmd = match action {
+            "play_pause" => 14u32,
+            "next" => 11u32,
+            "prev" => 12u32,
+            _ => return Err(format!("Acción multimedia desconocida: {action}")),
         };
 
         // Tier 1: SMTC direct session control (when SMTC is responsive)
@@ -950,62 +1354,111 @@ mod platform {
             }
         }
 
-        // Tier 2: Windows command execution via WScript.Shell.SendKeys (hidden window)
-        let ps_cmd = format!("(New-Object -ComObject WScript.Shell).SendKeys([char]{ch})");
-        if let Ok(status) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
-            .creation_flags(0x0800_0000)
-            .status()
-        {
-            if status.success() {
-                return Ok(());
+        // Tier 2: Resolve target (hwnd, proc_name) from REMEMBERED_MEDIA or fallback scan
+        let mut target: Option<(isize, String)> = {
+            if let Ok(mut guard) = remembered_media_lock().lock() {
+                if let Some(ref rem) = *guard {
+                    if is_window_valid(rem.hwnd) {
+                        Some((rem.hwnd, rem.proc_name.clone()))
+                    } else {
+                        *guard = None;
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if target.is_none() {
+            if let Some((hwnd, proc_name, title)) = find_fallback_media_window() {
+                let media = build_media_from_window_title(&proc_name, &title, 0.0, false);
+                if let Ok(mut guard) = remembered_media_lock().lock() {
+                    *guard = Some(RememberedMedia {
+                        media,
+                        hwnd,
+                        proc_name: proc_name.clone(),
+                        raw_window_title: title,
+                        optimistic_playing: None,
+                        grace_until: None,
+                    });
+                }
+                target = Some((hwnd, proc_name));
             }
         }
 
-        // Tier 3: Fallback to SendInput with KEYEVENTF_EXTENDEDKEY / keybd_event
-        let vk = match action {
-            "play_pause" => VK_MEDIA_PLAY_PAUSE,
-            "next" => VK_MEDIA_NEXT_TRACK,
-            "prev" => VK_MEDIA_PREV_TRACK,
-            _ => return Err(format!("Acción multimedia desconocida: {action}")),
-        };
-        unsafe {
-            let inputs = [
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: 0,
-                            dwFlags: KEYEVENTF_EXTENDEDKEY,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: 0,
-                            dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-            ];
-            let sent_count = SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            );
-            if sent_count == 0 {
-                keybd_event(vk as u8, 0, 0, 0);
-                keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
+        let mut active_hwnd: isize = 0;
+        if let Some((mut hwnd, proc_name)) = target {
+            if is_browser_process(&proc_name) {
+                let mut live_title = get_hwnd_title(hwnd);
+                if score_media_window_title(&live_title) < 2 {
+                    if let Some((better_hwnd, better_title)) =
+                        find_best_media_window_for_proc(&proc_name)
+                    {
+                        hwnd = better_hwnd;
+                        live_title = better_title;
+                    }
+                }
+                active_hwnd = hwnd;
+                if score_media_window_title(&live_title) >= 2 {
+                    focus_hwnd_for_shortcut(hwnd);
+                    let keys = shortcut_keys_for_target(&proc_name, &live_title, action);
+                    send_key_combo(&keys);
+                } else {
+                    let _ = send_appcommand_to_hwnd(hwnd, cmd);
+                    send_global_media_key(action);
+                }
+            } else {
+                active_hwnd = hwnd;
+                if !send_appcommand_to_hwnd(hwnd, cmd) {
+                    let live_title = get_hwnd_title(hwnd);
+                    focus_hwnd_for_shortcut(hwnd);
+                    let keys = shortcut_keys_for_target(&proc_name, &live_title, action);
+                    send_key_combo(&keys);
+                }
+            }
+        } else {
+            send_global_media_key(action);
+        }
+
+        // Optimistic state & immediate cache update so UI stays responsive
+        if action == "next" || action == "prev" {
+            std::thread::sleep(Duration::from_millis(350));
+        }
+        if let Ok(mut guard) = remembered_media_lock().lock() {
+            if let Some(ref mut rem) = *guard {
+                if active_hwnd != 0 && is_window_valid(active_hwnd) {
+                    rem.hwnd = active_hwnd;
+                }
+                if action == "play_pause" {
+                    rem.media.is_playing = !rem.media.is_playing;
+                    rem.optimistic_playing = Some(rem.media.is_playing);
+                    rem.grace_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(1800));
+                    if !rem.media.is_playing {
+                        rem.media.audio_peak = 0.0;
+                    }
+                } else {
+                    rem.media.is_playing = true;
+                    rem.optimistic_playing = Some(true);
+                    rem.grace_until =
+                        Some(std::time::Instant::now() + Duration::from_millis(2200));
+                    if is_window_valid(rem.hwnd) {
+                        let new_title = get_hwnd_title(rem.hwnd);
+                        apply_paused_window_title(
+                            &mut rem.media,
+                            &rem.proc_name,
+                            &mut rem.raw_window_title,
+                            &new_title,
+                        );
+                    }
+                }
+                write_live_media_to_global_cache(rem.media.clone());
             }
         }
+
         Ok(())
     }
 
@@ -1266,10 +1719,74 @@ mod tests {
     }
 
     #[test]
-    fn sendkeys_char_for_action_maps_all_media_actions() {
-        assert_eq!(sendkeys_char_for_action("play_pause"), Some(179));
-        assert_eq!(sendkeys_char_for_action("next"), Some(176));
-        assert_eq!(sendkeys_char_for_action("prev"), Some(177));
-        assert_eq!(sendkeys_char_for_action("unknown"), None);
+    fn shortcut_keys_for_target_covers_browsers_and_native_players() {
+        assert_eq!(
+            shortcut_keys_for_target("brave.exe", "Daft Punk - YouTube - Brave", "play_pause"),
+            vec![0x4B] // 'K'
+        );
+        assert_eq!(
+            shortcut_keys_for_target("chrome.exe", "Daft Punk - YouTube - Google Chrome", "next"),
+            vec![0x10, 0x4E] // Shift + N
+        );
+        assert_eq!(
+            shortcut_keys_for_target("msedge.exe", "Daft Punk - YouTube - Microsoft Edge", "prev"),
+            vec![0x10, 0x50] // Shift + P
+        );
+        assert_eq!(
+            shortcut_keys_for_target("brave.exe", "Song - YouTube Music - Brave", "play_pause"),
+            vec![0x20] // Space
+        );
+        assert_eq!(
+            shortcut_keys_for_target("Spotify.exe", "Gorillaz - DARE", "next"),
+            vec![0x11, 0x27] // Ctrl + Right
+        );
+        assert_eq!(
+            shortcut_keys_for_target("Spotify.exe", "Gorillaz - DARE", "prev"),
+            vec![0x11, 0x25] // Ctrl + Left
+        );
+        assert_eq!(
+            shortcut_keys_for_target("vlc.exe", "Movie.mkv - VLC media player", "next"),
+            vec![0x4E] // 'N'
+        );
+        assert_eq!(
+            shortcut_keys_for_target("vlc.exe", "Movie.mkv - VLC media player", "prev"),
+            vec![0x50] // 'P'
+        );
+    }
+
+    #[test]
+    fn apply_paused_window_title_retains_track_on_generic_or_non_media_tab() {
+        let mut media = build_media_from_window_title(
+            "Spotify.exe",
+            "Gorillaz - DARE",
+            0.0,
+            false,
+        );
+        let mut raw = "Gorillaz - DARE".to_string();
+
+        // Spotify pausing changes window title to "Spotify Premium" -> must preserve track
+        apply_paused_window_title(&mut media, "Spotify.exe", &mut raw, "Spotify Premium");
+        assert_eq!(media.title, "Gorillaz - DARE");
+        assert_eq!(raw, "Gorillaz - DARE");
+
+        // Browser switching to a non-media tab while paused -> must preserve YouTube track
+        let mut yt_media = build_media_from_window_title(
+            "brave.exe",
+            "UWAIE - KAPO - YouTube - Brave",
+            0.0,
+            false,
+        );
+        let mut yt_raw = "UWAIE - KAPO - YouTube - Brave".to_string();
+        apply_paused_window_title(&mut yt_media, "brave.exe", &mut yt_raw, "GitHub - Brave");
+        assert_eq!(yt_media.title, "UWAIE - KAPO");
+
+        // Switching to a new YouTube video updates the remembered track
+        apply_paused_window_title(
+            &mut yt_media,
+            "brave.exe",
+            &mut yt_raw,
+            "Instant Crush - YouTube - Brave",
+        );
+        assert_eq!(yt_media.title, "Instant Crush");
     }
 }
