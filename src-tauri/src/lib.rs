@@ -188,10 +188,9 @@ fn set_island_geometry(mode: String, edge: String, app: AppHandle) -> Result<(),
 fn island_dims(mode: &str, _edge: &str) -> (f64, f64) {
     match mode {
         "expanded" => (460.0, 265.0),
-        "unified-hidden" => (220.0, 14.0),
         "unified-expanded" => (960.0, 275.0),
-        "unified-compact" => (960.0, 62.0),
-        _ => (320.0, 40.0),
+        "unified-compact" | "unified-hidden" => (960.0, 62.0),
+        _ => (220.0, 36.0),
     }
 }
 
@@ -221,15 +220,11 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
         let work = mon.work_area();
 
         let (logical_w, logical_h) = if is_unified_mode {
-            if mode == "unified-hidden" {
-                (220.0, 14.0)
+            let max_bar_w = ((mon_size.width as f64 / scale) * 0.88).clamp(620.0, 1480.0);
+            if mode == "unified-expanded" {
+                (max_bar_w, 275.0)
             } else {
-                let max_bar_w = ((mon_size.width as f64 / scale) * 0.88).clamp(620.0, 1480.0);
-                if mode == "unified-expanded" {
-                    (max_bar_w, 275.0)
-                } else {
-                    (max_bar_w, 62.0)
-                }
+                (max_bar_w, 62.0)
             }
         } else {
             island_dims(mode, edge)
@@ -241,11 +236,7 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
         let cx = mon_pos.x + (mw - phys_w) / 2;
         let work_cx = work.position.x + (work.size.width as i32 - phys_w) / 2;
         let (x, y) = if is_unified_mode {
-            let margin = if mode == "unified-hidden" {
-                (4.0 * scale).round() as i32
-            } else {
-                (10.0 * scale).round() as i32
-            };
+            let margin = (10.0 * scale).round() as i32;
             (cx, mon_pos.y + mon_size.height as i32 - phys_h - margin)
         } else if edge_id == 1 {
             let dock_active =

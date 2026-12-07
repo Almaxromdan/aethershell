@@ -21,6 +21,12 @@ export type AccentColorId =
 
 export type FontFamilyId = "system" | "inter" | "mono" | "rounded";
 
+export type BorderStyleId = "pill" | "soft" | "sharp";
+
+export type BarScaleId = "compact" | "normal" | "large";
+
+export type AnimSpeedId = "smooth" | "fast" | "reduced";
+
 export interface BarItemsConfig {
   quickApps: boolean;
   runningApps: boolean;
@@ -41,6 +47,10 @@ export interface AppSettings {
   autoHideUnifiedBar: boolean;
   accentColor: AccentColorId | string;
   fontFamily: FontFamilyId;
+  borderStyle: BorderStyleId;
+  barScale: BarScaleId;
+  clock24h: boolean;
+  animSpeed: AnimSpeedId;
   barItems: BarItemsConfig;
   tabOrder: IslandTab[];
   hiddenTabs: IslandTab[];

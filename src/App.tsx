@@ -95,6 +95,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoHideUnifiedBar: true,
   accentColor: "silver",
   fontFamily: "system",
+  borderStyle: "pill",
+  barScale: "normal",
+  clock24h: true,
+  animSpeed: "smooth",
   barItems: {
     quickApps: true,
     runningApps: true,
@@ -239,7 +243,7 @@ export function App() {
   const [droppedFiles, setDroppedFiles] = useState<string[]>([]);
   const [dockWindows, setDockWindows] = useState<DockWindowItem[]>([]);
   const [pinnedApps, setPinnedApps] = useState<PinnedTaskbarApp[]>([]);
-  const [unifiedHidden, setUnifiedHidden] = useState(false);
+  const [islandIdle, setIslandIdle] = useState(false);
   const iconCacheRef = useRef<Map<string, string>>(new Map());
 
   // Media extras
@@ -295,14 +299,24 @@ export function App() {
     () => resolvePersonalizationVars(settings.accentColor, settings.fontFamily, settings.theme),
     [settings.accentColor, settings.fontFamily, settings.theme]
   );
+  const shellRadius =
+    settings.borderStyle === "sharp" ? "8px" : settings.borderStyle === "soft" ? "15px" : "24px";
+  const barScale =
+    settings.barScale === "compact" ? "0.86" : settings.barScale === "large" ? "1.1" : "1";
+  const animSpeed =
+    settings.animSpeed === "reduced" ? "0.01" : settings.animSpeed === "fast" ? "0.55" : "1";
+
   const shellStyle = useMemo(
     () =>
       ({
         "--accent": personalizationVars.accent,
         "--accent-soft": personalizationVars.accentSoft,
         "--font-sans": personalizationVars.fontSans,
+        "--shell-radius": shellRadius,
+        "--bar-scale": barScale,
+        "--anim-speed": animSpeed,
       }) as CSSProperties,
-    [personalizationVars]
+    [personalizationVars, shellRadius, barScale, animSpeed]
   );
 
   const visibleTabs = useMemo(() => {
@@ -320,7 +334,10 @@ export function App() {
     document.documentElement.style.setProperty("--accent", personalizationVars.accent);
     document.documentElement.style.setProperty("--accent-soft", personalizationVars.accentSoft);
     document.documentElement.style.setProperty("--font-sans", personalizationVars.fontSans);
-  }, [settings.theme, settings.glassOpacity, personalizationVars]);
+    document.documentElement.style.setProperty("--shell-radius", shellRadius);
+    document.documentElement.style.setProperty("--bar-scale", barScale);
+    document.documentElement.style.setProperty("--anim-speed", animSpeed);
+  }, [settings.theme, settings.glassOpacity, personalizationVars, shellRadius, barScale, animSpeed]);
 
   // Sync Windows 11 taskbar theme with AetherShell light/dark mode
   useEffect(() => {
@@ -333,7 +350,7 @@ export function App() {
     if (!isTauriEnv() || windowRole !== "main") return;
     api.setDockMode(settings.dockEnabled, undefined, settings.unifiedBar).catch(() => {});
     if (!unifiedMode || !settings.autoHideUnifiedBar) {
-      setUnifiedHidden(false);
+      setIslandIdle(false);
     }
     const geomMode = unifiedMode
       ? expandedRef.current
@@ -408,17 +425,12 @@ export function App() {
     }
   }, []);
 
-  const restoreUnifiedBar = useCallback(() => {
+  const wakeUnifiedIsland = useCallback(() => {
     cancelUnifiedHideTimer();
-    setUnifiedHidden((prev) => {
-      if (prev && isTauriEnv() && unifiedMode) {
-        api.setIslandGeometry(expandedRef.current ? "unified-expanded" : "unified-compact", settings.edge).catch(() => {});
-      }
-      return false;
-    });
-  }, [cancelUnifiedHideTimer, settings.edge, unifiedMode]);
+    setIslandIdle(false);
+  }, [cancelUnifiedHideTimer]);
 
-  const scheduleUnifiedHide = useCallback(() => {
+  const scheduleIslandIdle = useCallback(() => {
     if (!unifiedMode || !settings.autoHideUnifiedBar) return;
     cancelUnifiedHideTimer();
     unifiedHideTimerRef.current = window.setTimeout(() => {
@@ -432,16 +444,13 @@ export function App() {
       ) {
         return;
       }
-      setUnifiedHidden(true);
-      if (isTauriEnv()) {
-        api.setIslandGeometry("unified-hidden", settings.edge).catch(() => {});
-      }
+      setIslandIdle(true);
     }, 550);
-  }, [cancelUnifiedHideTimer, settings.autoHideUnifiedBar, settings.edge, unifiedMode]);
+  }, [cancelUnifiedHideTimer, settings.autoHideUnifiedBar, unifiedMode]);
 
   const expandIslandSmoothly = useCallback(() => {
     cancelUnifiedHideTimer();
-    setUnifiedHidden(false);
+    setIslandIdle(false);
     if (collapseTimerRef.current) {
       window.clearTimeout(collapseTimerRef.current);
       collapseTimerRef.current = null;
@@ -796,7 +805,7 @@ export function App() {
     if (!isTauriEnv() || windowRole !== "main" || !unifiedMode) return;
     let cancelled = false;
     const poll = () => {
-      if ((fullscreenBusy && settings.autoHideFullscreen && !expanded) || unifiedHidden) return;
+      if (fullscreenBusy && settings.autoHideFullscreen && !expanded) return;
       api
         .listDockWindows()
         .then((list) => {
@@ -810,7 +819,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [windowRole, unifiedMode, unifiedHidden, fullscreenBusy, settings.autoHideFullscreen, expanded]);
+  }, [windowRole, unifiedMode, fullscreenBusy, settings.autoHideFullscreen, expanded]);
 
   // System volume when the media tab opens
   useEffect(() => {
@@ -992,7 +1001,11 @@ export function App() {
     persistReminders(remindersRef.current.map((r) => (r.id === id ? { ...r, done: !r.done } : r)));
   const deleteReminder = (id: string) => persistReminders(remindersRef.current.filter((r) => r.id !== id));
 
-  const timeFormatted = now.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
+  const timeFormatted = now.toLocaleTimeString("es-ES", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: !settings.clock24h,
+  });
   const ergoMins = Math.floor(secondsUntilBreak / 60);
   const ergoSecs = secondsUntilBreak % 60;
   const timerRemaining = timerEnd === null ? null : Math.max(0, Math.ceil((timerEnd - now.getTime()) / 1000));
@@ -1706,30 +1719,13 @@ export function App() {
   );
 
   if (unifiedMode) {
-    if (unifiedHidden && !expanded) {
-      return (
-        <div
-          className={`app-shell unified-viewport is-unified-hidden ${lowPowerActive ? "low-power-mode" : ""}`}
-          style={shellStyle}
-          onMouseEnter={restoreUnifiedBar}
-          onClick={restoreUnifiedBar}
-        >
-          <div
-            className="unified-hidden-pill"
-            title="Acercar cursor para mostrar barra de AetherShell"
-          />
-        </div>
-      );
-    }
-
     return (
       <div
         className={`app-shell unified-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
         style={shellStyle}
-        onMouseEnter={restoreUnifiedBar}
         onMouseLeave={() => {
           scheduleCollapseOnLeave();
-          scheduleUnifiedHide();
+          scheduleIslandIdle();
         }}
         onPointerDown={() => {
           pointerDownRef.current = true;
@@ -1847,10 +1843,15 @@ export function App() {
           {/* Center: Dynamic Island Pill integrated into the capsule */}
           <button
             type="button"
-            className={`unified-island-center ${ambientGlowClass} ${expanded ? "is-open" : ""}`}
+            className={`unified-island-center ${ambientGlowClass} ${expanded ? "is-open" : ""} ${islandIdle && !expanded && !toast ? "is-island-idle" : ""}`}
             style={ambientGlowStyle}
-            onMouseEnter={expandIslandSmoothly}
+            onMouseEnter={() => {
+              wakeUnifiedIsland();
+              expandIslandSmoothly();
+            }}
+            onMouseLeave={scheduleIslandIdle}
             onClick={() => {
+              wakeUnifiedIsland();
               if (expanded) {
                 setPinnedOpen(false);
                 collapseIslandSmoothly(true);

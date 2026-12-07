@@ -15,13 +15,34 @@ import {
 } from "lucide-react";
 import { ACCENT_PRESETS, api, FONT_PRESETS, isTauriEnv } from "../lib/tauri";
 import type {
+  AnimSpeedId,
   AppSettings,
   BarItemsConfig,
+  BarScaleId,
+  BorderStyleId,
   IslandEdge,
   IslandTab,
   RamPurgeReport,
   ShellIntegrationStatus,
 } from "../types";
+
+const BORDER_OPTIONS: Array<{ id: BorderStyleId; label: string; hint: string }> = [
+  { id: "pill", label: "Redondeada iOS", hint: "Bordes amplios tipo cápsula (24px)" },
+  { id: "soft", label: "Suave", hint: "Esquinas moderadas (15px)" },
+  { id: "sharp", label: "Compacta", hint: "Bordes precisos (8px)" },
+];
+
+const BAR_SCALE_OPTIONS: Array<{ id: BarScaleId; label: string; hint: string }> = [
+  { id: "compact", label: "Compacta", hint: "46 px de alto" },
+  { id: "normal", label: "Normal", hint: "54 px de alto" },
+  { id: "large", label: "Grande", hint: "60 px de alto" },
+];
+
+const ANIM_SPEED_OPTIONS: Array<{ id: AnimSpeedId; label: string; hint: string }> = [
+  { id: "smooth", label: "Fluida", hint: "Spring suave (1.0x)" },
+  { id: "fast", label: "Rápida", hint: "Respuesta ágil (0.55x)" },
+  { id: "reduced", label: "Reducida", hint: "Mínimo movimiento" },
+];
 
 const EDGE_OPTIONS: Array<{ id: IslandEdge; label: string; hint: string }> = [
   { id: "top", label: "Arriba", hint: "Notch superior (estilo iPhone)" },
@@ -195,9 +216,75 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <div>
                 <div className="widget-title" style={{ marginBottom: 8 }}>
-                  Elementos visibles en la barra
+                  Estilo de bordes
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+                  {BORDER_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`profile-tile ${settings.borderStyle === opt.id ? "active" : ""}`}
+                      onClick={() => onUpdateSettings({ ...settings, borderStyle: opt.id })}
+                    >
+                      <div className="profile-tile-name">{opt.label}</div>
+                      <div className="profile-tile-sub">{opt.hint}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="widget-title" style={{ marginBottom: 8 }}>
+                  Tamaño de la barra y velocidad de animaciones
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8, marginBottom: 8 }}>
+                  {BAR_SCALE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`profile-tile ${settings.barScale === opt.id ? "active" : ""}`}
+                      onClick={() => onUpdateSettings({ ...settings, barScale: opt.id })}
+                    >
+                      <div className="profile-tile-name">{opt.label}</div>
+                      <div className="profile-tile-sub">{opt.hint}</div>
+                    </button>
+                  ))}
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+                  {ANIM_SPEED_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`profile-tile ${settings.animSpeed === opt.id ? "active" : ""}`}
+                      onClick={() => onUpdateSettings({ ...settings, animSpeed: opt.id })}
+                    >
+                      <div className="profile-tile-name">{opt.label}</div>
+                      <div className="profile-tile-sub">{opt.hint}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="widget-title" style={{ marginBottom: 8 }}>
+                  Elementos visibles en la barra y reloj
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="list-card" style={{ padding: "8px 12px" }}>
+                    <div>
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>Formato de reloj 24 horas</div>
+                      <div className="muted">
+                        {settings.clock24h ? "Formato 24h (ej. 19:15)" : "Formato 12h (ej. 7:15 p. m.)"}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.clock24h}
+                      onChange={(e) =>
+                        onUpdateSettings({ ...settings, clock24h: e.target.checked })
+                      }
+                    />
+                  </div>
                   {BAR_ITEM_LABELS.map((item) => (
                     <div key={item.key} className="list-card" style={{ padding: "8px 12px" }}>
                       <div>
@@ -216,15 +303,15 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
 
               <div>
                 <div className="widget-title" style={{ marginBottom: 8 }}>
-                  Comportamiento de la barra unificada
+                  Comportamiento de la Isla Dinámica
                 </div>
                 <div className="list-card">
                   <div>
                     <div style={{ fontSize: 13, fontWeight: 600 }}>
-                      Auto-ocultar barra unificada al salir el cursor
+                      Auto-ocultar Isla Dinámica al salir el cursor
                     </div>
                     <div className="muted">
-                      Contrae la cápsula inferior a una píldora discreta de 10 px hasta que acerques el cursor
+                      Minimiza solo la píldora central de la Isla al salir el cursor, manteniendo la barra siempre visible
                     </div>
                   </div>
                   <input

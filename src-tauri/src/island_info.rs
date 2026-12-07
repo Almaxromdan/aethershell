@@ -352,93 +352,14 @@ where
     pick_best_browser_window_title(&candidates).unwrap_or_default()
 }
 
-/// Maps a media control action string to its Win32 `WM_APPCOMMAND` command ID.
-pub fn appcommand_for_action(action: &str) -> Option<u32> {
+/// Maps a media control action string to the WScript.Shell `SendKeys([char]N)` code.
+pub fn sendkeys_char_for_action(action: &str) -> Option<u16> {
     match action {
-        "play_pause" => Some(14), // APPCOMMAND_MEDIA_PLAY_PAUSE
-        "next" => Some(11),       // APPCOMMAND_MEDIA_NEXTTRACK
-        "prev" => Some(12),       // APPCOMMAND_MEDIA_PREVIOUSTRACK
+        "play_pause" => Some(179), // 0xB3 = VK_MEDIA_PLAY_PAUSE
+        "next" => Some(176),       // 0xB0 = VK_MEDIA_NEXT_TRACK
+        "prev" => Some(177),       // 0xB1 = VK_MEDIA_PREV_TRACK
         _ => None,
     }
-}
-
-fn is_known_media_or_browser_proc(proc_lower: &str) -> bool {
-    [
-        "spotify.exe",
-        "vlc.exe",
-        "tidal.exe",
-        "applemusic.exe",
-        "deezer.exe",
-        "aimp.exe",
-        "foobar2000.exe",
-        "potplayermini64.exe",
-        "potplayer.exe",
-        "brave.exe",
-        "chrome.exe",
-        "msedge.exe",
-        "opera.exe",
-        "firefox.exe",
-        "vivaldi.exe",
-        "arc.exe",
-    ]
-    .iter()
-    .any(|p| *p == proc_lower)
-}
-
-/// Picks the best target window handle from `(hwnd, proc_name, window_title)` candidates
-/// for targeted `WM_APPCOMMAND` delivery.
-pub fn pick_best_media_hwnd_candidate(
-    candidates: &[(isize, String, String)],
-    active_proc: Option<&str>,
-) -> Option<isize> {
-    let active_lower = active_proc
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty());
-    let mut best: Option<(u8, isize)> = None;
-
-    for (hwnd, proc_name, title) in candidates {
-        let proc_lower = proc_name.trim().to_lowercase();
-        let trimmed_title = title.trim();
-        if trimmed_title.is_empty() || proc_lower.is_empty() {
-            continue;
-        }
-        let matches_active = active_lower
-            .as_ref()
-            .map(|a| a == &proc_lower || proc_lower.trim_end_matches(".exe") == a.trim_end_matches(".exe"))
-            .unwrap_or(false);
-        let known = is_known_media_or_browser_proc(&proc_lower);
-        if !matches_active && !known {
-            continue;
-        }
-
-        let title_score = score_media_window_title(trimmed_title);
-        let dedicated = proc_lower.contains("spotify")
-            || proc_lower.contains("vlc")
-            || proc_lower.contains("tidal")
-            || proc_lower.contains("applemusic")
-            || proc_lower.contains("aimp")
-            || proc_lower.contains("foobar");
-
-        let score = if matches_active && title_score == 3 {
-            6
-        } else if matches_active && (title_score == 2 || dedicated) {
-            5
-        } else if title_score == 3 || (matches_active && known) {
-            4
-        } else if dedicated || title_score == 2 {
-            3
-        } else if known {
-            2
-        } else {
-            1
-        };
-
-        if best.map(|(s, _)| score > s).unwrap_or(true) {
-            best = Some((score, *hwnd));
-        }
-    }
-
-    best.map(|(_, h)| h)
 }
 
 pub fn ticks_to_sec(ticks: i64) -> f64 {
@@ -995,87 +916,10 @@ mod platform {
         }
     }
 
-    fn active_audio_process_name() -> Option<String> {
-        let active = fallback_active_audio_media();
-        if active.has_session && !active.source_app.is_empty() {
-            Some(active.source_app)
-        } else {
-            None
-        }
-    }
-
-    fn find_best_media_hwnd() -> Option<windows_sys::Win32::Foundation::HWND> {
-        use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, TRUE};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-            IsWindowVisible,
-        };
-
-        struct Ctx {
-            candidates: Vec<(isize, String, String)>,
-        }
-
-        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            if IsWindowVisible(hwnd) == 0 {
-                return TRUE;
-            }
-            let len = GetWindowTextLengthW(hwnd);
-            if len <= 0 {
-                return TRUE;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == 0 {
-                return TRUE;
-            }
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if handle.is_null() {
-                return TRUE;
-            }
-            let mut path_buf = vec![0u16; 320];
-            let mut size = path_buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(handle, 0, path_buf.as_mut_ptr(), &mut size);
-            CloseHandle(handle);
-            if ok == 0 || size == 0 {
-                return TRUE;
-            }
-            let full_path = String::from_utf16_lossy(&path_buf[..size as usize]);
-            let proc_name = std::path::Path::new(&full_path)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if proc_name.is_empty() {
-                return TRUE;
-            }
-
-            let mut title_buf = vec![0u16; (len + 1) as usize];
-            let copied = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-            if copied > 0 {
-                let title = String::from_utf16_lossy(&title_buf[..copied as usize]);
-                if !title.trim().is_empty() {
-                    let ctx = &mut *(lparam as *mut Ctx);
-                    ctx.candidates.push((hwnd as isize, proc_name, title));
-                }
-            }
-            TRUE
-        }
-
-        let mut ctx = Ctx {
-            candidates: Vec::new(),
-        };
-        unsafe {
-            EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
-        }
-        let active_proc = active_audio_process_name();
-        pick_best_media_hwnd_candidate(&ctx.candidates, active_proc.as_deref())
-            .map(|h| h as windows_sys::Win32::Foundation::HWND)
-    }
-
     pub fn send_media_control(action: &str) -> Result<(), String> {
-        let Some(cmd) = appcommand_for_action(action) else {
+        use std::os::windows::process::CommandExt;
+
+        let Some(ch) = sendkeys_char_for_action(action) else {
             return Err(format!("Acción multimedia desconocida: {action}"));
         };
 
@@ -1106,30 +950,19 @@ mod platform {
             }
         }
 
-        // Tier 2: Targeted WM_APPCOMMAND to the active browser/media player HWND
-        if let Some(hwnd) = find_best_media_hwnd() {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_APPCOMMAND,
-            };
-            let mut result: usize = 0;
-            let lparam = ((cmd << 16) as u32) as isize;
-            let sent = unsafe {
-                SendMessageTimeoutW(
-                    hwnd,
-                    WM_APPCOMMAND,
-                    hwnd as usize,
-                    lparam,
-                    SMTO_ABORTIFHUNG,
-                    150,
-                    &mut result,
-                )
-            };
-            if sent != 0 && result != 0 {
+        // Tier 2: Windows command execution via WScript.Shell.SendKeys (hidden window)
+        let ps_cmd = format!("(New-Object -ComObject WScript.Shell).SendKeys([char]{ch})");
+        if let Ok(status) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .creation_flags(0x0800_0000)
+            .status()
+        {
+            if status.success() {
                 return Ok(());
             }
         }
 
-        // Tier 3: Global SendInput with KEYEVENTF_EXTENDEDKEY, falling back to keybd_event
+        // Tier 3: Fallback to SendInput with KEYEVENTF_EXTENDEDKEY / keybd_event
         let vk = match action {
             "play_pause" => VK_MEDIA_PLAY_PAUSE,
             "next" => VK_MEDIA_NEXT_TRACK,
@@ -1433,26 +1266,10 @@ mod tests {
     }
 
     #[test]
-    fn appcommand_for_action_maps_all_media_actions() {
-        assert_eq!(appcommand_for_action("play_pause"), Some(14));
-        assert_eq!(appcommand_for_action("next"), Some(11));
-        assert_eq!(appcommand_for_action("prev"), Some(12));
-        assert_eq!(appcommand_for_action("unknown"), None);
-    }
-
-    #[test]
-    fn pick_best_media_hwnd_candidate_prioritizes_active_media() {
-        let candidates = vec![
-            (101, "Code.exe".into(), "Visual Studio Code".into()),
-            (102, "chrome.exe".into(), "Docs - Google Chrome".into()),
-            (103, "brave.exe".into(), "Daft Punk - Instant Crush - YouTube - Brave".into()),
-            (104, "Spotify.exe".into(), "Spotify Free".into()),
-        ];
-        // Active audio from brave.exe picks the YouTube Brave window
-        assert_eq!(pick_best_media_hwnd_candidate(&candidates, Some("brave")), Some(103));
-        // Active audio from Spotify picks Spotify
-        assert_eq!(pick_best_media_hwnd_candidate(&candidates, Some("Spotify")), Some(104));
-        // No active audio still prefers YouTube window over generic Chrome Docs
-        assert_eq!(pick_best_media_hwnd_candidate(&candidates, None), Some(103));
+    fn sendkeys_char_for_action_maps_all_media_actions() {
+        assert_eq!(sendkeys_char_for_action("play_pause"), Some(179));
+        assert_eq!(sendkeys_char_for_action("next"), Some(176));
+        assert_eq!(sendkeys_char_for_action("prev"), Some(177));
+        assert_eq!(sendkeys_char_for_action("unknown"), None);
     }
 }
