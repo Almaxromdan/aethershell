@@ -1,6 +1,6 @@
 [package]
 name = "aethershell"
-version = "0.9.0"
+version = "1.0.0"
 description = "AetherShell - Isla Dinámica flotante y suite de productividad offline para Windows 11"
 authors = ["Almaxromdan"]
 edition = "2021"

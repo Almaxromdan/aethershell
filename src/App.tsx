@@ -43,7 +43,8 @@ import {
   Zap,
 } from "lucide-react";
 import { api, getWindowRole, isTauriEnv, pickFiles, safeListen } from "./lib/tauri";
-import { AppLogoBadge } from "./components/AppLogoBadge";
+import { lookupOnlineAlbumArt } from "./lib/mediaArt";
+import { AppLogoBadge, getBrandGlowColor } from "./components/AppLogoBadge";
 import { FloatingDock } from "./components/FloatingDock";
 import type {
   AppSettings,
@@ -566,9 +567,12 @@ export function App() {
     api.getIslandLive().then(applyLive).catch(() => {});
   }, [windowRole, applyLive]);
 
-  // Album art / video thumbnail follows the current track (from non-blocking cache)
+  // Album art / video thumbnail follows the current track:
+  // 1) SMTC native artwork if present
+  // 2) Online iTunes HD album cover if classified as music
+  // 3) null -> HD vector browser/platform logo for normal videos
   const mediaKey = liveState.media.has_session
-    ? `${liveState.media.title}|${liveState.media.artist}|${liveState.media.source_app}`
+    ? `${liveState.media.title}|${liveState.media.artist}|${liveState.media.source_app}|${liveState.media.app_brand}`
     : "";
   useEffect(() => {
     if (windowRole !== "main" || !isTauriEnv()) return;
@@ -577,16 +581,27 @@ export function App() {
       return;
     }
     let cancelled = false;
-    const fetchThumb = () => {
-      api
-        .getMediaThumbnail()
-        .then((t) => {
-          if (!cancelled) setThumb(t ?? null);
-        })
-        .catch(() => {});
+    const currentMedia = liveState.media;
+    const resolveThumb = async () => {
+      try {
+        const smtcThumb = await api.getMediaThumbnail();
+        if (cancelled) return;
+        if (smtcThumb) {
+          setThumb(smtcThumb);
+          return;
+        }
+        const onlineArt = await lookupOnlineAlbumArt(currentMedia);
+        if (!cancelled) {
+          setThumb(onlineArt);
+        }
+      } catch {
+        // ignore
+      }
     };
-    fetchThumb();
-    const retry = window.setTimeout(fetchThumb, 900);
+    void resolveThumb();
+    const retry = window.setTimeout(() => {
+      void resolveThumb();
+    }, 900);
     return () => {
       cancelled = true;
       window.clearTimeout(retry);
@@ -1100,6 +1115,13 @@ export function App() {
     month: "2-digit",
   }).format(now);
 
+  const ambientGlowStyle = media.has_session
+    ? ({ "--island-glow": getBrandGlowColor(media.app_brand) } as CSSProperties)
+    : undefined;
+  const ambientGlowClass = media.has_session
+    ? `has-ambient-glow ${media.is_playing ? "is-playing" : ""}`
+    : "";
+
   const expandedIslandContent = (
     <>
             <div className="island-nav">
@@ -1155,9 +1177,19 @@ export function App() {
                   <div className="island-media-row">
                     <div className="island-art-wrap">
                       <div className="island-art">
-                        {thumb && media.has_session ? <img src={thumb} alt="" /> : <Music size={26} />}
+                        {media.has_session ? (
+                          thumb ? (
+                            <img src={thumb} alt="" />
+                          ) : (
+                            <div className="media-cover-hd">
+                              <AppLogoBadge brand={media.app_brand} size={52} variant="cover" />
+                            </div>
+                          )
+                        ) : (
+                          <Music size={26} />
+                        )}
                       </div>
-                      {media.has_session && <AppLogoBadge brand={media.app_brand} size={26} />}
+                      {media.has_session && thumb && <AppLogoBadge brand={media.app_brand} size={24} />}
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div
@@ -1566,7 +1598,8 @@ export function App() {
       >
         {expanded && (
           <div
-            className={`island-pill is-expanded edge-bottom unified-drawer ${isCollapsing ? "is-collapsing" : ""}`}
+            className={`island-pill is-expanded edge-bottom unified-drawer ${ambientGlowClass} ${isCollapsing ? "is-collapsing" : ""}`}
+            style={ambientGlowStyle}
             onMouseEnter={expandIslandSmoothly}
           >
             {expandedIslandContent}
@@ -1636,7 +1669,8 @@ export function App() {
           {/* Center: Dynamic Island Pill integrated into the capsule */}
           <button
             type="button"
-            className={`unified-island-center ${expanded ? "is-open" : ""}`}
+            className={`unified-island-center ${ambientGlowClass} ${expanded ? "is-open" : ""}`}
+            style={ambientGlowStyle}
             onMouseEnter={expandIslandSmoothly}
             onClick={() => {
               if (expanded) {
@@ -1650,10 +1684,14 @@ export function App() {
           >
             <div className="island-compact-left">
               {media.has_session ? (
-                <div className="compact-logo-wrap">
-                  {thumb ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
-                  <AppLogoBadge brand={media.app_brand} size={16} />
-                </div>
+                thumb ? (
+                  <div className="compact-logo-wrap">
+                    <img className="mini-art" src={thumb} alt="" />
+                    <AppLogoBadge brand={media.app_brand} size={15} />
+                  </div>
+                ) : (
+                  <AppLogoBadge brand={media.app_brand} size={22} variant="cover" />
+                )
               ) : (
                 <span className="brand-orb" />
               )}
@@ -1755,7 +1793,8 @@ export function App() {
       }}
     >
       <div
-        className={pillClass}
+        className={`${pillClass} ${ambientGlowClass}`}
+        style={ambientGlowStyle}
         onClick={() => {
           if (!expanded) expandIslandSmoothly();
         }}
@@ -1764,10 +1803,14 @@ export function App() {
           <>
             <div className="island-compact-left">
               {media.has_session ? (
-                <div className="compact-logo-wrap">
-                  {thumb ? <img className="mini-art" src={thumb} alt="" /> : <span className="brand-orb" />}
-                  <AppLogoBadge brand={media.app_brand} size={16} />
-                </div>
+                thumb ? (
+                  <div className="compact-logo-wrap">
+                    <img className="mini-art" src={thumb} alt="" />
+                    <AppLogoBadge brand={media.app_brand} size={15} />
+                  </div>
+                ) : (
+                  <AppLogoBadge brand={media.app_brand} size={22} variant="cover" />
+                )
               ) : (
                 <span className="brand-orb" />
               )}

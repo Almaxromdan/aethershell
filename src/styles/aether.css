@@ -303,19 +303,19 @@ pre {
   border: 1px solid var(--border-subtle);
 }
 
-/* Equalizer bars (GPU transform only) */
+/* Equalizer bars (Zenit-inspired centered GPU transform) */
 .eq-bars {
   display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 13px;
+  align-items: center;
+  gap: 2.5px;
+  height: 14px;
 }
 .eq-bar {
   width: 2.5px;
   height: 100%;
   border-radius: 999px;
   background: var(--accent);
-  transform-origin: bottom center;
+  transform-origin: center center;
   will-change: transform;
 }
 .eq-bars.playing .eq-bar:nth-child(1) {
@@ -1264,6 +1264,56 @@ pre {
   color: var(--ios-red);
   border-color: rgba(255, 69, 58, 0.28);
   background: rgba(255, 69, 58, 0.1);
+}
+
+.app-brand-cover {
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 4px 12px rgba(0, 0, 0, 0.32);
+}
+.media-cover-hd {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.media-cover-hd .app-brand-cover {
+  width: 100% !important;
+  height: 100% !important;
+  border-radius: 14px;
+}
+
+/* Zenit-inspired ambient glow around active media Island */
+.has-ambient-glow {
+  --island-glow: rgba(228, 228, 231, 0.24);
+  box-shadow:
+    var(--shadow),
+    0 0 18px -2px var(--island-glow),
+    inset 0 0 0 1px var(--island-glow);
+}
+.has-ambient-glow.is-playing {
+  animation: islandGlowPulse 2.6s ease-in-out infinite;
+}
+@keyframes islandGlowPulse {
+  0%,
+  100% {
+    box-shadow:
+      var(--shadow),
+      0 0 16px -2px var(--island-glow),
+      inset 0 0 0 1px var(--island-glow);
+  }
+  50% {
+    box-shadow:
+      var(--shadow),
+      0 0 26px 0 var(--island-glow),
+      inset 0 0 0 1px var(--island-glow);
+  }
 }
 
 /* =========================================================

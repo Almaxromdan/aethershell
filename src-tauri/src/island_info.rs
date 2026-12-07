@@ -15,6 +15,8 @@ pub struct MediaNowPlaying {
     pub position_sec: f64,
     pub duration_sec: f64,
     pub can_seek: bool,
+    #[serde(default)]
+    pub audio_peak: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -121,7 +123,6 @@ pub fn spawn_island_background_worker(cache: SharedIslandCache, low_power: Arc<A
                     smtc_mgr
                         .as_ref()
                         .and_then(platform::read_thumbnail_from_manager)
-                        .or_else(|| platform::fallback_media_thumbnail(&media.source_app))
                 } else {
                     None
                 };
@@ -171,6 +172,7 @@ pub fn empty_media() -> MediaNowPlaying {
         position_sec: 0.0,
         duration_sec: 0.0,
         can_seek: false,
+        audio_peak: 0.0,
     }
 }
 
@@ -503,25 +505,37 @@ mod platform {
         mgr
     }
 
+    fn is_dedicated_music_app(raw_id: &str) -> bool {
+        let lower = raw_id.to_lowercase();
+        [
+            "spotify",
+            "tidal",
+            "applemusic",
+            "youtubemusic",
+            "youtube-music",
+            "ytmusic",
+            "deezer",
+            "aimp",
+            "foobar",
+            "zunemusic",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
     fn pick_session(
         manager: &GlobalSystemMediaTransportControlsSessionManager,
     ) -> Option<GlobalSystemMediaTransportControlsSession> {
         let current = manager.GetCurrentSession().ok();
-        if let Some(ref s) = current {
-            let playing = s
-                .GetPlaybackInfo()
-                .ok()
-                .and_then(|i| i.PlaybackStatus().ok())
-                .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                .unwrap_or(false);
-            if playing {
-                return current;
-            }
-        }
+        let current_id = current
+            .as_ref()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|h| h.to_string_lossy())
+            .unwrap_or_default();
 
         if let Ok(sessions) = manager.GetSessions() {
             let count = sessions.Size().unwrap_or(0);
-            let mut fallback: Option<GlobalSystemMediaTransportControlsSession> = None;
+            let mut best: Option<(u8, GlobalSystemMediaTransportControlsSession)> = None;
             for idx in 0..count {
                 if let Ok(s) = sessions.GetAt(idx) {
                     let playing = s
@@ -532,21 +546,48 @@ mod platform {
                             st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
                         })
                         .unwrap_or(false);
-                    if playing {
-                        return Some(s);
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(s);
+                    let id = s
+                        .SourceAppUserModelId()
+                        .map(|h| h.to_string_lossy())
+                        .unwrap_or_default();
+                    let music = is_dedicated_music_app(&id);
+                    let is_current = !current_id.is_empty() && id == current_id;
+                    // Lower rank = higher priority: playing > paused, music app > browser, current > other
+                    let rank = (if playing { 0 } else { 4 })
+                        + (if music { 0 } else { 2 })
+                        + (if is_current { 0 } else { 1 });
+                    if best.as_ref().map(|(r, _)| rank < *r).unwrap_or(true) {
+                        best = Some((rank, s));
                     }
                 }
             }
-            if current.is_some() {
-                return current;
+            if let Some((_, s)) = best {
+                return Some(s);
             }
-            return fallback;
         }
 
         current
+    }
+
+    fn read_output_audio_peak() -> f32 {
+        init_winrt_mta();
+        unsafe {
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> = CoCreateInstance(
+                &MMDeviceEnumerator,
+                None::<&windows::core::IUnknown>,
+                CLSCTX_ALL,
+            ) else {
+                return 0.0;
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+                return 0.0;
+            };
+            let Ok(meter): Result<IAudioMeterInformation, _> = device.Activate(CLSCTX_ALL, None)
+            else {
+                return 0.0;
+            };
+            meter.GetPeakValue().unwrap_or(0.0).clamp(0.0, 1.0)
+        }
     }
 
     pub fn read_media_from_manager(
@@ -586,6 +627,12 @@ mod platform {
             })
             .unwrap_or((0.0, 0.0));
 
+        let audio_peak = if is_playing {
+            read_output_audio_peak()
+        } else {
+            0.0
+        };
+
         if let Ok(props_op) = session.TryGetMediaPropertiesAsync() {
             if let Some(props) = await_async!(props_op, 250) {
                 let raw_title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
@@ -621,6 +668,7 @@ mod platform {
                     position_sec,
                     duration_sec,
                     can_seek,
+                    audio_peak,
                 };
             }
         }
@@ -637,6 +685,7 @@ mod platform {
             position_sec,
             duration_sec,
             can_seek,
+            audio_peak,
         }
     }
 
@@ -756,6 +805,9 @@ mod platform {
                 let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
                     continue;
                 };
+                if ctrl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
+                    continue;
+                }
                 let pid = ctrl2.GetProcessId().unwrap_or(0);
                 if pid == 0 || pid == own_pid {
                     continue;
@@ -770,7 +822,7 @@ mod platform {
                 }
             }
 
-            if let Some((pid, _)) = best_pid {
+            if let Some((pid, peak)) = best_pid {
                 let (proc_name, direct_title) = crate::win_shell::find_process_and_title_by_pid(pid);
                 let win_title = resolve_media_window_title(
                     &direct_title,
@@ -805,6 +857,7 @@ mod platform {
                     position_sec: 0.0,
                     duration_sec: 0.0,
                     can_seek: false,
+                    audio_peak: peak.clamp(0.0, 1.0),
                 };
             }
         }
@@ -830,181 +883,6 @@ mod platform {
         let mut buf = vec![0u8; size as usize];
         reader.ReadBytes(&mut buf).ok()?;
         Some(image_data_url(&buf))
-    }
-
-    fn find_process_exe_path_by_app(source_app: &str) -> Option<String> {
-        use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, TRUE};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
-        };
-
-        struct Ctx {
-            target_lower: String,
-            exe_path: Option<String>,
-        }
-
-        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            if IsWindowVisible(hwnd) == 0 {
-                return TRUE;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == 0 {
-                return TRUE;
-            }
-            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-            if handle.is_null() {
-                return TRUE;
-            }
-            let mut buf = vec![0u16; 320];
-            let mut size = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
-            CloseHandle(handle);
-            if ok == 0 || size == 0 {
-                return TRUE;
-            }
-            let full_path = String::from_utf16_lossy(&buf[..size as usize]);
-            let file_name = std::path::Path::new(&full_path)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let stem = file_name.trim_end_matches(".exe");
-            let ctx = &mut *(lparam as *mut Ctx);
-            if stem == ctx.target_lower || file_name == ctx.target_lower {
-                ctx.exe_path = Some(full_path);
-                return FALSE;
-            }
-            TRUE
-        }
-
-        let target_lower = source_app.trim().to_lowercase();
-        if target_lower.is_empty() {
-            return None;
-        }
-        let mut ctx = Ctx {
-            target_lower,
-            exe_path: None,
-        };
-        unsafe {
-            EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
-        }
-        ctx.exe_path
-    }
-
-    fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
-        use std::collections::HashMap;
-        use std::io::Cursor;
-        use std::sync::{Mutex, OnceLock};
-        use windows_sys::Win32::Graphics::Gdi::{
-            CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
-            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
-
-        static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-        let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = cache.lock() {
-            if let Some(cached) = guard.get(exe_path) {
-                return cached.clone();
-            }
-        }
-
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ExtractIconExW(
-                lpszFile: *const u16,
-                nIconIndex: i32,
-                phiconLarge: *mut HICON,
-                phiconSmall: *mut HICON,
-                nIcons: u32,
-            ) -> u32;
-        }
-
-        let computed = unsafe {
-            let wide: Vec<u16> = exe_path.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut hicon: HICON = std::ptr::null_mut();
-            let count = ExtractIconExW(wide.as_ptr(), 0, &mut hicon, std::ptr::null_mut(), 1);
-            if count == 0 || hicon.is_null() {
-                None
-            } else {
-                let mut icon_info: ICONINFO = std::mem::zeroed();
-                let ok_info = GetIconInfo(hicon, &mut icon_info) != 0;
-                let mut out: Option<String> = None;
-                if ok_info && !icon_info.hbmColor.is_null() {
-                    let mut bmp: BITMAP = std::mem::zeroed();
-                    if GetObjectW(
-                        icon_info.hbmColor as _,
-                        std::mem::size_of::<BITMAP>() as i32,
-                        &mut bmp as *mut _ as _,
-                    ) != 0
-                        && bmp.bmWidth > 0
-                        && bmp.bmHeight > 0
-                    {
-                        let w = bmp.bmWidth as u32;
-                        let h = bmp.bmHeight as u32;
-                        let mut bi: BITMAPINFO = std::mem::zeroed();
-                        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                        bi.bmiHeader.biWidth = bmp.bmWidth;
-                        bi.bmiHeader.biHeight = -bmp.bmHeight;
-                        bi.bmiHeader.biPlanes = 1;
-                        bi.bmiHeader.biBitCount = 32;
-                        bi.bmiHeader.biCompression = BI_RGB;
-                        let mut pixels = vec![0u8; (w * h * 4) as usize];
-                        let hdc = CreateCompatibleDC(std::ptr::null_mut());
-                        if !hdc.is_null() {
-                            let rows = GetDIBits(
-                                hdc,
-                                icon_info.hbmColor,
-                                0,
-                                h,
-                                pixels.as_mut_ptr() as _,
-                                &mut bi,
-                                DIB_RGB_COLORS,
-                            );
-                            DeleteDC(hdc);
-                            if rows > 0 {
-                                for px in pixels.chunks_exact_mut(4) {
-                                    px.swap(0, 2);
-                                }
-                                if let Some(img) = image::RgbaImage::from_raw(w, h, pixels) {
-                                    let mut png_bytes = Vec::new();
-                                    if img
-                                        .write_to(
-                                            &mut Cursor::new(&mut png_bytes),
-                                            image::ImageFormat::Png,
-                                        )
-                                        .is_ok()
-                                    {
-                                        out = Some(image_data_url(&png_bytes));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if !icon_info.hbmColor.is_null() {
-                    DeleteObject(icon_info.hbmColor as _);
-                }
-                if !icon_info.hbmMask.is_null() {
-                    DeleteObject(icon_info.hbmMask as _);
-                }
-                DestroyIcon(hicon);
-                out
-            }
-        };
-
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(exe_path.to_string(), computed.clone());
-        }
-        computed
-    }
-
-    pub fn fallback_media_thumbnail(source_app: &str) -> Option<String> {
-        let exe_path = find_process_exe_path_by_app(source_app)?;
-        extract_exe_icon_data_url(&exe_path)
     }
 
     pub fn seek_media(seconds: f64) -> Result<(), String> {
