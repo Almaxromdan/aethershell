@@ -42,7 +42,16 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { api, getWindowRole, isTauriEnv, pickFiles, safeListen } from "./lib/tauri";
+import {
+  api,
+  cacheWindowIcons,
+  getWindowRole,
+  isTauriEnv,
+  matchPinnedWindow,
+  pickFiles,
+  resolvePersonalizationVars,
+  safeListen,
+} from "./lib/tauri";
 import { lookupOnlineAlbumArt } from "./lib/mediaArt";
 import { AppLogoBadge, getBrandGlowColor } from "./components/AppLogoBadge";
 import { FloatingDock } from "./components/FloatingDock";
@@ -54,6 +63,7 @@ import type {
   IslandLiveState,
   IslandTab,
   ModuleId,
+  PinnedTaskbarApp,
   ProfileId,
   ProfileMeta,
   RamPurgeReport,
@@ -82,6 +92,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   syncTaskbarTheme: true,
   dockEnabled: true,
   unifiedBar: true,
+  autoHideUnifiedBar: true,
+  accentColor: "silver",
+  fontFamily: "system",
+  barItems: {
+    quickApps: true,
+    runningApps: true,
+    battery: true,
+    volume: true,
+    clock: true,
+  },
   tabOrder: ["media", "dropzone", "system", "calendar", "apps"],
   hiddenTabs: [],
 };
@@ -91,9 +111,15 @@ function loadSettings(): AppSettings {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const edge = parsed.edge === "bottom" || parsed.edge === "top" ? parsed.edge : DEFAULT_SETTINGS.edge;
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      edge,
+      barItems: {
+        ...DEFAULT_SETTINGS.barItems,
+        ...(parsed.barItems ?? {}),
+      },
       tabOrder:
         parsed.tabOrder && parsed.tabOrder.length === DEFAULT_SETTINGS.tabOrder.length
           ? parsed.tabOrder
@@ -212,6 +238,9 @@ export function App() {
   const [clipboard, setClipboard] = useState<ClipboardEntry[]>([]);
   const [droppedFiles, setDroppedFiles] = useState<string[]>([]);
   const [dockWindows, setDockWindows] = useState<DockWindowItem[]>([]);
+  const [pinnedApps, setPinnedApps] = useState<PinnedTaskbarApp[]>([]);
+  const [unifiedHidden, setUnifiedHidden] = useState(false);
+  const iconCacheRef = useRef<Map<string, string>>(new Map());
 
   // Media extras
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
@@ -253,6 +282,7 @@ export function App() {
   const pointerDownRef = useRef(false);
   const collapseTimerRef = useRef<number | null>(null);
   const retractTimerRef = useRef<number | null>(null);
+  const unifiedHideTimerRef = useRef<number | null>(null);
   const lastAutoPurgeRef = useRef<number>(0);
 
   const currentProfileMeta = useMemo(
@@ -261,7 +291,19 @@ export function App() {
   );
   const lowPowerActive = fullscreenBusy || activeProfile === "game";
   const unifiedMode = settings.unifiedBar && settings.dockEnabled;
-  const vertical = !unifiedMode && (settings.edge === "left" || settings.edge === "right");
+  const personalizationVars = useMemo(
+    () => resolvePersonalizationVars(settings.accentColor, settings.fontFamily, settings.theme),
+    [settings.accentColor, settings.fontFamily, settings.theme]
+  );
+  const shellStyle = useMemo(
+    () =>
+      ({
+        "--accent": personalizationVars.accent,
+        "--accent-soft": personalizationVars.accentSoft,
+        "--font-sans": personalizationVars.fontSans,
+      }) as CSSProperties,
+    [personalizationVars]
+  );
 
   const visibleTabs = useMemo(() => {
     const list = settings.tabOrder.filter((t) => !settings.hiddenTabs.includes(t));
@@ -275,7 +317,10 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", settings.theme);
     document.documentElement.style.setProperty("--glass-alpha", String(settings.glassOpacity));
-  }, [settings.theme, settings.glassOpacity]);
+    document.documentElement.style.setProperty("--accent", personalizationVars.accent);
+    document.documentElement.style.setProperty("--accent-soft", personalizationVars.accentSoft);
+    document.documentElement.style.setProperty("--font-sans", personalizationVars.fontSans);
+  }, [settings.theme, settings.glassOpacity, personalizationVars]);
 
   // Sync Windows 11 taskbar theme with AetherShell light/dark mode
   useEffect(() => {
@@ -287,6 +332,9 @@ export function App() {
   useEffect(() => {
     if (!isTauriEnv() || windowRole !== "main") return;
     api.setDockMode(settings.dockEnabled, undefined, settings.unifiedBar).catch(() => {});
+    if (!unifiedMode || !settings.autoHideUnifiedBar) {
+      setUnifiedHidden(false);
+    }
     const geomMode = unifiedMode
       ? expandedRef.current
         ? "unified-expanded"
@@ -295,7 +343,7 @@ export function App() {
         ? "expanded"
         : "compact";
     api.setIslandGeometry(geomMode, settings.edge).catch(() => {});
-  }, [settings.dockEnabled, settings.unifiedBar, settings.edge, unifiedMode, windowRole]);
+  }, [settings.dockEnabled, settings.unifiedBar, settings.autoHideUnifiedBar, settings.edge, unifiedMode, windowRole]);
 
   // Sync auto-hide fullscreen preference to Rust
   useEffect(() => {
@@ -303,11 +351,11 @@ export function App() {
     api.setAutoHideFullscreen(settings.autoHideFullscreen).catch(() => {});
   }, [settings.autoHideFullscreen, windowRole]);
 
-  // Reposition Island immediately when user changes edge in Settings
+  // Reposition Island immediately when user changes edge in Settings (classic mode)
   useEffect(() => {
-    if (!isTauriEnv() || windowRole !== "main") return;
+    if (!isTauriEnv() || windowRole !== "main" || unifiedMode) return;
     api.setIslandGeometry(expandedRef.current ? "expanded" : "compact", settings.edge).catch(() => {});
-  }, [settings.edge, windowRole]);
+  }, [settings.edge, unifiedMode, windowRole]);
 
   // Global pointer-up listener so slider drags never get interrupted by mouseleave
   useEffect(() => {
@@ -353,7 +401,47 @@ export function App() {
     }
   }, []);
 
+  const cancelUnifiedHideTimer = useCallback(() => {
+    if (unifiedHideTimerRef.current) {
+      window.clearTimeout(unifiedHideTimerRef.current);
+      unifiedHideTimerRef.current = null;
+    }
+  }, []);
+
+  const restoreUnifiedBar = useCallback(() => {
+    cancelUnifiedHideTimer();
+    setUnifiedHidden((prev) => {
+      if (prev && isTauriEnv() && unifiedMode) {
+        api.setIslandGeometry(expandedRef.current ? "unified-expanded" : "unified-compact", settings.edge).catch(() => {});
+      }
+      return false;
+    });
+  }, [cancelUnifiedHideTimer, settings.edge, unifiedMode]);
+
+  const scheduleUnifiedHide = useCallback(() => {
+    if (!unifiedMode || !settings.autoHideUnifiedBar) return;
+    cancelUnifiedHideTimer();
+    unifiedHideTimerRef.current = window.setTimeout(() => {
+      if (
+        !unifiedMode ||
+        !settings.autoHideUnifiedBar ||
+        expandedRef.current ||
+        pinnedRef.current ||
+        pointerDownRef.current ||
+        isFormInputFocused()
+      ) {
+        return;
+      }
+      setUnifiedHidden(true);
+      if (isTauriEnv()) {
+        api.setIslandGeometry("unified-hidden", settings.edge).catch(() => {});
+      }
+    }, 550);
+  }, [cancelUnifiedHideTimer, settings.autoHideUnifiedBar, settings.edge, unifiedMode]);
+
   const expandIslandSmoothly = useCallback(() => {
+    cancelUnifiedHideTimer();
+    setUnifiedHidden(false);
     if (collapseTimerRef.current) {
       window.clearTimeout(collapseTimerRef.current);
       collapseTimerRef.current = null;
@@ -370,7 +458,7 @@ export function App() {
       }
       setExpanded(true);
     }
-  }, [settings.edge, unifiedMode]);
+  }, [cancelUnifiedHideTimer, settings.edge, unifiedMode]);
 
   const collapseIslandSmoothly = useCallback(
     (force = false) => {
@@ -565,6 +653,12 @@ export function App() {
     api.getShellStatus().then(setShellStatus).catch(() => {});
     api.getClipboardHistory().then(setClipboard).catch(() => {});
     api.getIslandLive().then(applyLive).catch(() => {});
+    api
+      .listPinnedTaskbarApps()
+      .then((apps) => {
+        if (Array.isArray(apps)) setPinnedApps(apps);
+      })
+      .catch(() => {});
   }, [windowRole, applyLive]);
 
   // Album art / video thumbnail follows the current track:
@@ -702,11 +796,11 @@ export function App() {
     if (!isTauriEnv() || windowRole !== "main" || !unifiedMode) return;
     let cancelled = false;
     const poll = () => {
-      if (fullscreenBusy && settings.autoHideFullscreen && !expanded) return;
+      if ((fullscreenBusy && settings.autoHideFullscreen && !expanded) || unifiedHidden) return;
       api
         .listDockWindows()
         .then((list) => {
-          if (!cancelled) setDockWindows(list);
+          if (!cancelled) setDockWindows(cacheWindowIcons(list, iconCacheRef.current));
         })
         .catch(() => {});
     };
@@ -716,7 +810,7 @@ export function App() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [windowRole, unifiedMode, fullscreenBusy, settings.autoHideFullscreen, expanded]);
+  }, [windowRole, unifiedMode, unifiedHidden, fullscreenBusy, settings.autoHideFullscreen, expanded]);
 
   // System volume when the media tab opens
   useEffect(() => {
@@ -899,8 +993,6 @@ export function App() {
   const deleteReminder = (id: string) => persistReminders(remindersRef.current.filter((r) => r.id !== id));
 
   const timeFormatted = now.toLocaleTimeString("es-ES", { hour: "2-digit", minute: "2-digit" });
-  const hourStr = pad2(now.getHours());
-  const minStr = pad2(now.getMinutes());
   const ergoMins = Math.floor(secondsUntilBreak / 60);
   const ergoSecs = secondsUntilBreak % 60;
   const timerRemaining = timerEnd === null ? null : Math.max(0, Math.ceil((timerEnd - now.getTime()) / 1000));
@@ -948,14 +1040,16 @@ export function App() {
   /* ===================== FLOATING BUBBLE DOCK ===================== */
   if (windowRole === "dock") {
     return (
-      <FloatingDock
-        timeFormatted={timeFormatted}
-        isMuted={isMuted}
-        onToggleMute={handleToggleMute}
-        onOpenModule={(mod) => {
-          if (isTauriEnv()) api.openSpotlightModule(mod, []).catch(() => {});
-        }}
-      />
+      <div className="app-shell" style={shellStyle}>
+        <FloatingDock
+          timeFormatted={timeFormatted}
+          isMuted={isMuted}
+          onToggleMute={handleToggleMute}
+          onOpenModule={(mod) => {
+            if (isTauriEnv()) api.openSpotlightModule(mod, []).catch(() => {});
+          }}
+        />
+      </div>
     );
   }
 
@@ -970,7 +1064,7 @@ export function App() {
     };
 
     return (
-      <div className={`island-viewport ${lowPowerActive ? "low-power-mode" : ""}`}>
+      <div className={`app-shell island-viewport ${lowPowerActive ? "low-power-mode" : ""}`} style={shellStyle}>
         <Suspense fallback={null}>
           {spotlightModule === "launcher" && (
             <LauncherModal
@@ -1101,25 +1195,18 @@ export function App() {
     );
   }
 
-  /* ===================== DYNAMIC ISLAND (any screen edge) ===================== */
+  /* ===================== DYNAMIC ISLAND (top / bottom edge) ===================== */
   const pillClass = [
     "island-pill",
     expanded ? "is-expanded" : "is-compact",
     `edge-${settings.edge}`,
-    vertical ? "is-vertical" : "",
     isCollapsing ? "is-collapsing" : "",
   ]
     .filter(Boolean)
     .join(" ");
 
   const CollapseChevron =
-    unifiedMode || settings.edge === "bottom"
-      ? ChevronDown
-      : settings.edge === "left"
-        ? ChevronLeft
-        : settings.edge === "right"
-          ? ChevronRight
-          : ChevronUp;
+    unifiedMode || settings.edge === "bottom" ? ChevronDown : ChevronUp;
 
   const shortDate = new Intl.DateTimeFormat("es-ES", {
     day: "2-digit",
@@ -1619,12 +1706,34 @@ export function App() {
   );
 
   if (unifiedMode) {
+    if (unifiedHidden && !expanded) {
+      return (
+        <div
+          className={`app-shell unified-viewport is-unified-hidden ${lowPowerActive ? "low-power-mode" : ""}`}
+          style={shellStyle}
+          onMouseEnter={restoreUnifiedBar}
+          onClick={restoreUnifiedBar}
+        >
+          <div
+            className="unified-hidden-pill"
+            title="Acercar cursor para mostrar barra de AetherShell"
+          />
+        </div>
+      );
+    }
+
     return (
       <div
-        className={`unified-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
-        onMouseLeave={scheduleCollapseOnLeave}
+        className={`app-shell unified-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
+        style={shellStyle}
+        onMouseEnter={restoreUnifiedBar}
+        onMouseLeave={() => {
+          scheduleCollapseOnLeave();
+          scheduleUnifiedHide();
+        }}
         onPointerDown={() => {
           pointerDownRef.current = true;
+          cancelUnifiedHideTimer();
           if (collapseTimerRef.current) {
             window.clearTimeout(collapseTimerRef.current);
             collapseTimerRef.current = null;
@@ -1642,7 +1751,7 @@ export function App() {
         )}
 
         <div className="unified-bar-capsule">
-          {/* Left: Start, Quick Launch & Running Windows */}
+          {/* Left: Start, Pinned Apps & Running Windows */}
           <div className="unified-bar-left">
             <button
               className="dock-btn dock-btn-start"
@@ -1651,54 +1760,88 @@ export function App() {
             >
               <Command size={16} />
             </button>
-            <button
-              className="dock-btn"
-              onClick={() => api.launchAppTarget("explorer").catch(() => {})}
-              title="Explorador de Windows"
-            >
-              <Folder size={16} />
-            </button>
-            <button
-              className="dock-btn"
-              onClick={() => api.launchAppTarget("terminal").catch(() => {})}
-              title="Windows Terminal"
-            >
-              <Terminal size={16} />
-            </button>
-            <button
-              className="dock-btn"
-              onClick={() => api.launchAppTarget("browser").catch(() => {})}
-              title="Navegador web"
-            >
-              <Globe size={16} />
-            </button>
-            <span className="dock-sep" />
-            <div className="dock-apps">
-              {dockWindows.length > 0 ? (
-                dockWindows.map((w) => {
-                  const shortName = w.process_name.replace(/\.exe$/i, "") || w.title.slice(0, 2);
+            {settings.barItems.quickApps && (
+              pinnedApps.length > 0 ? (
+                pinnedApps.map((app) => {
+                  const matched = matchPinnedWindow(app, dockWindows);
                   return (
                     <button
-                      key={w.hwnd}
-                      className={`dock-btn ${w.is_foreground ? "is-fg" : ""} ${w.is_minimized ? "is-min" : ""}`}
-                      onClick={() => api.focusDockWindow(w.hwnd).catch(() => {})}
-                      title={`${w.title}${shortName ? ` · ${shortName}` : ""}`}
+                      key={app.target_path}
+                      className={`dock-btn ${matched ? (matched.is_foreground ? "is-fg" : "is-pinned-running") : ""}`}
+                      onClick={() => {
+                        if (matched) api.focusDockWindow(matched.hwnd).catch(() => {});
+                        else api.launchAppTarget(app.target_path).catch(() => {});
+                      }}
+                      title={app.name}
                     >
-                      {w.icon_data_url ? (
-                        <img className="dock-exe-icon" src={w.icon_data_url} alt="" />
+                      {app.icon_data_url ? (
+                        <img className="dock-exe-icon" src={app.icon_data_url} alt="" />
                       ) : (
                         <span style={{ fontSize: 11, fontWeight: 700 }}>
-                          {shortName.slice(0, 2).toUpperCase()}
+                          {app.name.slice(0, 2).toUpperCase()}
                         </span>
                       )}
-                      <span className="dock-active-dot" />
+                      {matched && <span className="dock-active-dot" />}
                     </button>
                   );
                 })
               ) : (
-                <span className="dock-empty-hint">Escritorio limpio</span>
-              )}
-            </div>
+                <>
+                  <button
+                    className="dock-btn"
+                    onClick={() => api.launchAppTarget("explorer").catch(() => {})}
+                    title="Explorador de Windows"
+                  >
+                    <Folder size={16} />
+                  </button>
+                  <button
+                    className="dock-btn"
+                    onClick={() => api.launchAppTarget("terminal").catch(() => {})}
+                    title="Windows Terminal"
+                  >
+                    <Terminal size={16} />
+                  </button>
+                  <button
+                    className="dock-btn"
+                    onClick={() => api.launchAppTarget("browser").catch(() => {})}
+                    title="Navegador web"
+                  >
+                    <Globe size={16} />
+                  </button>
+                </>
+              )
+            )}
+            {settings.barItems.runningApps && (
+              <>
+                <span className="dock-sep" />
+                <div className="dock-apps">
+                  {dockWindows.length > 0 ? (
+                    dockWindows.map((w) => {
+                      const shortName = w.process_name.replace(/\.exe$/i, "") || w.title.slice(0, 2);
+                      return (
+                        <button
+                          key={w.hwnd}
+                          className={`dock-btn ${w.is_foreground ? "is-fg" : ""} ${w.is_minimized ? "is-min" : ""}`}
+                          onClick={() => api.focusDockWindow(w.hwnd).catch(() => {})}
+                          title={`${w.title}${shortName ? ` · ${shortName}` : ""}`}
+                        >
+                          {w.icon_data_url ? (
+                            <img className="dock-exe-icon" src={w.icon_data_url} alt="" />
+                          ) : (
+                            <span style={{ fontSize: 11, fontWeight: 700 }}>
+                              {shortName.slice(0, 2).toUpperCase()}
+                            </span>
+                          )}
+                          <span className="dock-active-dot" />
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <span className="dock-empty-hint">Escritorio limpio</span>
+                  )}
+                </div>
+              </>
+            )}
           </div>
 
           {/* Center: Dynamic Island Pill integrated into the capsule */}
@@ -1781,7 +1924,7 @@ export function App() {
           {/* Right: System Tray (Battery, Mute, Clock/Date, Settings) */}
           <div className="unified-bar-right">
             <span className="dock-sep" />
-            {liveState.power.has_battery && (
+            {settings.barItems.battery && liveState.power.has_battery && (
               <span
                 className="dock-tray-pill mono"
                 title={`${liveState.power.device_label} · ${liveState.power.battery_percent}%${liveState.power.is_charging ? " (Cargando)" : ""}`}
@@ -1790,17 +1933,21 @@ export function App() {
                 <span>{liveState.power.battery_percent}%</span>
               </span>
             )}
-            <button
-              className="dock-btn"
-              onClick={handleToggleMute}
-              title={isMuted ? "Activar sonido" : "Silenciar"}
-            >
-              {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-            </button>
-            <div className="dock-clock-group" title="Hora y fecha del sistema">
-              <span className="dock-clock mono">{timeFormatted}</span>
-              <span className="dock-date mono">{shortDate}</span>
-            </div>
+            {settings.barItems.volume && (
+              <button
+                className="dock-btn"
+                onClick={handleToggleMute}
+                title={isMuted ? "Activar sonido" : "Silenciar"}
+              >
+                {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+              </button>
+            )}
+            {settings.barItems.clock && (
+              <div className="dock-clock-group" title="Hora y fecha del sistema">
+                <span className="dock-clock mono">{timeFormatted}</span>
+                <span className="dock-date mono">{shortDate}</span>
+              </div>
+            )}
             <button
               className="dock-btn"
               onClick={() => openModuleInCenter("settings")}
@@ -1816,7 +1963,8 @@ export function App() {
 
   return (
     <div
-      className={`island-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
+      className={`app-shell island-viewport ${lowPowerActive ? "low-power-mode" : ""}`}
+      style={shellStyle}
       onMouseEnter={expandIslandSmoothly}
       onMouseLeave={scheduleCollapseOnLeave}
       onPointerDown={() => {
@@ -1848,19 +1996,6 @@ export function App() {
                 )
               ) : (
                 <span className="brand-orb" />
-              )}
-              {vertical && !media.has_session && (
-                <div className="vertical-clock">
-                  <span>{hourStr}</span>
-                  <span>{minStr}</span>
-                </div>
-              )}
-              {vertical && media.has_session && (
-                <div className={`eq-bars ${media.is_playing ? "playing" : "paused"}`}>
-                  <span className="eq-bar" />
-                  <span className="eq-bar" />
-                  <span className="eq-bar" />
-                </div>
               )}
               {toast ? (
                 <span className="island-compact-title compact-toast">{toast}</span>
@@ -1906,8 +2041,7 @@ export function App() {
                   />
                 </svg>
               </div>
-              {!vertical && (settings.edge === "bottom" ? <ChevronUp size={13} /> : <ChevronDown size={13} />)}
-              {vertical && (settings.edge === "left" ? <ChevronRight size={13} /> : <ChevronLeft size={13} />)}
+              {settings.edge === "bottom" ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
             </div>
           </>
         ) : (

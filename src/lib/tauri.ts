@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
+  AccentColorId,
   BatchRenameRule,
   BluetoothBattery,
   ClipboardEntry,
@@ -9,15 +10,18 @@ import type {
   ConverterCapabilities,
   DiskAnalysis,
   DockWindowItem,
+  FontFamilyId,
   IslandLiveState,
   IslandEdge,
   IslandMode,
   LauncherResult,
   OrganizePlan,
+  PinnedTaskbarApp,
   RamPurgeReport,
   RenamePreviewItem,
   ShellIntegrationStatus,
   SystemSnapshot,
+  ThemeMode,
   WindowGeometry,
   WindowLayoutSnapshot,
 } from "../types";
@@ -72,6 +76,7 @@ export const api = {
   resizeDockWindow: (width: number) =>
     safeInvoke<void>("resize_dock_window", { width }),
   listDockWindows: () => safeInvoke<DockWindowItem[]>("list_dock_windows_cmd"),
+  listPinnedTaskbarApps: () => safeInvoke<PinnedTaskbarApp[]>("list_pinned_taskbar_apps"),
   focusDockWindow: (hwnd: number) => safeInvoke<void>("focus_dock_window", { hwnd }),
   setIslandGeometry: (mode: IslandMode, edge: IslandEdge) =>
     safeInvoke<void>("set_island_geometry", { mode, edge }),
@@ -151,6 +156,88 @@ export const api = {
   applyWindowLayout: (layoutId: string) =>
     safeInvoke<number>("apply_window_layout", { layoutId }),
 };
+
+export const ACCENT_PRESETS: Array<{
+  id: AccentColorId;
+  label: string;
+  swatch: string;
+  dark: string;
+  light: string;
+  soft: string;
+}> = [
+  { id: "silver", label: "Plata", swatch: "#e4e4e7", dark: "#e4e4e7", light: "#1c1c1e", soft: "rgba(228, 228, 231, 0.20)" },
+  { id: "blue", label: "Azul", swatch: "#3b82f6", dark: "#60a5fa", light: "#2563eb", soft: "rgba(59, 130, 246, 0.22)" },
+  { id: "emerald", label: "Esmeralda", swatch: "#10b981", dark: "#34d399", light: "#059669", soft: "rgba(16, 185, 129, 0.22)" },
+  { id: "amber", label: "Ámbar", swatch: "#f59e0b", dark: "#fbbf24", light: "#d97706", soft: "rgba(245, 158, 11, 0.22)" },
+  { id: "violet", label: "Violeta", swatch: "#8b5cf6", dark: "#a78bfa", light: "#7c3aed", soft: "rgba(139, 92, 246, 0.22)" },
+  { id: "rose", label: "Rosa", swatch: "#f43f5e", dark: "#fb7185", light: "#e11d48", soft: "rgba(244, 63, 94, 0.22)" },
+];
+
+export const FONT_PRESETS: Array<{ id: FontFamilyId; label: string; css: string }> = [
+  { id: "system", label: "Windows 11", css: '"Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif' },
+  { id: "inter", label: "Inter", css: '"Inter", "Segoe UI Variable", system-ui, sans-serif' },
+  { id: "mono", label: "Monoespacio", css: '"JetBrains Mono", "Cascadia Code", "Consolas", monospace' },
+  { id: "rounded", label: "Redondeada", css: '"SF Pro Rounded", "Nunito", "Segoe UI Variable", system-ui, sans-serif' },
+];
+
+/** Resolve CSS variable values for accent color and font family. */
+export function resolvePersonalizationVars(
+  accentColor: string,
+  fontFamily: FontFamilyId,
+  theme: ThemeMode
+): { accent: string; accentSoft: string; fontSans: string } {
+  const preset = ACCENT_PRESETS.find((p) => p.id === accentColor);
+  let accent = preset ? (theme === "light" ? preset.light : preset.dark) : accentColor;
+  let accentSoft = preset ? preset.soft : "rgba(228, 228, 231, 0.20)";
+
+  if (!preset && /^#[0-9a-fA-F]{6}$/.test(accentColor)) {
+    const r = parseInt(accentColor.slice(1, 3), 16);
+    const g = parseInt(accentColor.slice(3, 5), 16);
+    const b = parseInt(accentColor.slice(5, 7), 16);
+    accent = accentColor;
+    accentSoft = `rgba(${r}, ${g}, ${b}, 0.22)`;
+  }
+
+  const font = FONT_PRESETS.find((f) => f.id === fontFamily) ?? FONT_PRESETS[0];
+  return { accent, accentSoft, fontSans: font.css };
+}
+
+/** Reuse cached data-URL icons by process_name so periodic window polls avoid string churn. */
+export function cacheWindowIcons(
+  list: DockWindowItem[],
+  cache: Map<string, string>
+): DockWindowItem[] {
+  return list.map((w) => {
+    const key = w.process_name.toLowerCase();
+    if (key) {
+      const existing = cache.get(key);
+      if (existing) {
+        return w.icon_data_url === existing ? w : { ...w, icon_data_url: existing };
+      }
+      if (w.icon_data_url) {
+        if (cache.size > 120) cache.clear();
+        cache.set(key, w.icon_data_url);
+      }
+    }
+    return w;
+  });
+}
+
+/** Match a pinned taskbar shortcut against currently running windows. */
+export function matchPinnedWindow(
+  app: PinnedTaskbarApp,
+  windows: DockWindowItem[]
+): DockWindowItem | undefined {
+  const exeName = (app.target_path.split(/[/\\]/).pop() ?? "").toLowerCase();
+  const appLower = app.name.toLowerCase();
+  const matches = windows.filter((w) => {
+    const proc = w.process_name.toLowerCase();
+    if (exeName && proc === exeName) return true;
+    const procStem = proc.replace(/\.exe$/i, "");
+    return procStem.length > 1 && appLower.includes(procStem);
+  });
+  return matches.find((w) => w.is_foreground) ?? matches[0];
+}
 
 export function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";

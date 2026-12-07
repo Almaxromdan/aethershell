@@ -11,6 +11,24 @@ export type ModuleId =
 
 export type ThemeMode = "dark" | "light";
 
+export type AccentColorId =
+  | "silver"
+  | "blue"
+  | "emerald"
+  | "amber"
+  | "violet"
+  | "rose";
+
+export type FontFamilyId = "system" | "inter" | "mono" | "rounded";
+
+export interface BarItemsConfig {
+  quickApps: boolean;
+  runningApps: boolean;
+  battery: boolean;
+  volume: boolean;
+  clock: boolean;
+}
+
 export interface AppSettings {
   theme: ThemeMode;
   edge: IslandEdge;
@@ -20,6 +38,10 @@ export interface AppSettings {
   syncTaskbarTheme: boolean;
   dockEnabled: boolean;
   unifiedBar: boolean;
+  autoHideUnifiedBar: boolean;
+  accentColor: AccentColorId | string;
+  fontFamily: FontFamilyId;
+  barItems: BarItemsConfig;
   tabOrder: IslandTab[];
   hiddenTabs: IslandTab[];
 }
@@ -176,11 +198,12 @@ export type IslandMode =
   | "expanded"
   | "drawer"
   | "unified-compact"
-  | "unified-expanded";
+  | "unified-expanded"
+  | "unified-hidden";
 
 export type IslandTab = "media" | "dropzone" | "system" | "calendar" | "apps";
 
-export type IslandEdge = "top" | "bottom" | "left" | "right";
+export type IslandEdge = "top" | "bottom";
 
 export interface Reminder {
   id: string;
@@ -215,6 +238,12 @@ export interface DockWindowItem {
   process_name: string;
   is_foreground: boolean;
   is_minimized: boolean;
+  icon_data_url?: string | null;
+}
+
+export interface PinnedTaskbarApp {
+  name: string;
+  target_path: string;
   icon_data_url?: string | null;
 }
 

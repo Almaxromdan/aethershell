@@ -35,8 +35,9 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use win_shell::{
     capture_windows, detect_fullscreen_or_game, focus_or_toggle_window, hide_taskbar,
     is_fast_boot_enabled, is_taskbar_hidden, launch_system_target, list_dock_windows,
-    restore_taskbar, restore_taskbar_if_hidden, restore_windows, set_fast_boot,
-    set_topmost_rect_no_activate, set_windows_taskbar_light_theme, DockWindowItem,
+    list_pinned_taskbar_apps as scan_pinned_taskbar_apps, restore_taskbar,
+    restore_taskbar_if_hidden, restore_windows, set_fast_boot, set_topmost_rect_no_activate,
+    set_windows_taskbar_light_theme, trim_process_working_set, DockWindowItem, PinnedTaskbarApp,
     ShellIntegrationStatus, WindowGeometry, WindowLayoutSnapshot,
 };
 
@@ -162,6 +163,13 @@ async fn list_dock_windows_cmd() -> Vec<DockWindowItem> {
 }
 
 #[tauri::command]
+async fn list_pinned_taskbar_apps() -> Vec<PinnedTaskbarApp> {
+    tauri::async_runtime::spawn_blocking(scan_pinned_taskbar_apps)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
 fn focus_dock_window(hwnd: isize) -> Result<(), String> {
     focus_or_toggle_window(hwnd)
 }
@@ -170,28 +178,27 @@ fn focus_dock_window(hwnd: isize) -> Result<(), String> {
 fn set_island_geometry(mode: String, edge: String, app: AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("main") {
         position_island_window(&win, &mode, &edge)?;
+        if mode == "compact" || mode == "unified-compact" || mode == "unified-hidden" {
+            trim_process_working_set();
+        }
     }
     Ok(())
 }
 
-fn island_dims(mode: &str, edge: &str) -> (f64, f64) {
-    let vertical = edge == "left" || edge == "right";
-    match (mode, vertical) {
-        ("expanded", false) => (580.0, 294.0),
-        ("expanded", true) => (376.0, 470.0),
-        (_, false) => (320.0, 40.0),
-        (_, true) => (50.0, 176.0),
+fn island_dims(mode: &str, _edge: &str) -> (f64, f64) {
+    match mode {
+        "expanded" => (460.0, 265.0),
+        "unified-hidden" => (220.0, 14.0),
+        "unified-expanded" => (960.0, 275.0),
+        "unified-compact" => (960.0, 62.0),
+        _ => (320.0, 40.0),
     }
 }
 
 fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Result<(), String> {
-    let is_unified_mode = mode == "unified-compact" || mode == "unified-expanded";
-    let edge_id = match edge {
-        "bottom" => 1,
-        "left" => 2,
-        "right" => 3,
-        _ => 0,
-    };
+    let is_unified_mode =
+        mode == "unified-compact" || mode == "unified-expanded" || mode == "unified-hidden";
+    let edge_id = if edge == "bottom" { 1 } else { 0 };
     ISLAND_EDGE.store(if is_unified_mode { 1 } else { edge_id }, Ordering::SeqCst);
 
     let monitor = if is_unified_mode {
@@ -214,11 +221,15 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
         let work = mon.work_area();
 
         let (logical_w, logical_h) = if is_unified_mode {
-            let max_bar_w = ((mon_size.width as f64 / scale) * 0.88).clamp(620.0, 1480.0);
-            if mode == "unified-expanded" {
-                (max_bar_w, 380.0)
+            if mode == "unified-hidden" {
+                (220.0, 14.0)
             } else {
-                (max_bar_w, 62.0)
+                let max_bar_w = ((mon_size.width as f64 / scale) * 0.88).clamp(620.0, 1480.0);
+                if mode == "unified-expanded" {
+                    (max_bar_w, 275.0)
+                } else {
+                    (max_bar_w, 62.0)
+                }
             }
         } else {
             island_dims(mode, edge)
@@ -229,31 +240,29 @@ fn position_island_window(window: &WebviewWindow, mode: &str, edge: &str) -> Res
         let mw = mon_size.width as i32;
         let cx = mon_pos.x + (mw - phys_w) / 2;
         let work_cx = work.position.x + (work.size.width as i32 - phys_w) / 2;
-        let work_cy = work.position.y + (work.size.height as i32 - phys_h) / 2;
         let (x, y) = if is_unified_mode {
-            let margin = (10.0 * scale).round() as i32;
+            let margin = if mode == "unified-hidden" {
+                (4.0 * scale).round() as i32
+            } else {
+                (10.0 * scale).round() as i32
+            };
             (cx, mon_pos.y + mon_size.height as i32 - phys_h - margin)
+        } else if edge_id == 1 {
+            let dock_active =
+                DOCK_VISIBLE.load(Ordering::Relaxed) && !UNIFIED_BAR_ACTIVE.load(Ordering::Relaxed);
+            let dock_reserve = if dock_active {
+                (82.0 * scale).round() as i32
+            } else {
+                0
+            };
+            let bottom_y = if dock_active || is_taskbar_hidden() {
+                mon_pos.y + mon_size.height as i32
+            } else {
+                work.position.y + work.size.height as i32
+            };
+            (work_cx, bottom_y - phys_h - dock_reserve)
         } else {
-            match edge_id {
-                1 => {
-                    let dock_active = DOCK_VISIBLE.load(Ordering::Relaxed)
-                        && !UNIFIED_BAR_ACTIVE.load(Ordering::Relaxed);
-                    let dock_reserve = if dock_active {
-                        (82.0 * scale).round() as i32
-                    } else {
-                        0
-                    };
-                    let bottom_y = if dock_active || is_taskbar_hidden() {
-                        mon_pos.y + mon_size.height as i32
-                    } else {
-                        work.position.y + work.size.height as i32
-                    };
-                    (work_cx, bottom_y - phys_h - dock_reserve)
-                }
-                2 => (work.position.x, work_cy),
-                3 => (work.position.x + work.size.width as i32 - phys_w, work_cy),
-                _ => (cx, mon_pos.y),
-            }
+            (cx, mon_pos.y)
         };
 
         #[cfg(windows)]
@@ -865,11 +874,10 @@ pub fn run() {
                     let (mx, my) = (mp.x, mp.y);
                     let (mw, mh) = (ms.width as i32, ms.height as i32);
                     let band = 3;
-                    let at_edge = match ISLAND_EDGE.load(Ordering::Relaxed) {
-                        1 => cy >= my + mh - band && (cx - (mx + mw / 2)).abs() < 340,
-                        2 => cx <= mx + band && (cy - (my + mh / 2)).abs() < 220,
-                        3 => cx >= mx + mw - band && (cy - (my + mh / 2)).abs() < 220,
-                        _ => cy <= my + band && (cx - (mx + mw / 2)).abs() < 340,
+                    let at_edge = if ISLAND_EDGE.load(Ordering::Relaxed) == 1 {
+                        cy >= my + mh - band && (cx - (mx + mw / 2)).abs() < 340
+                    } else {
+                        cy <= my + band && (cx - (mx + mw / 2)).abs() < 340
                     };
                     if !peeking {
                         if at_edge {
@@ -903,6 +911,7 @@ pub fn run() {
             set_dock_mode,
             resize_dock_window,
             list_dock_windows_cmd,
+            list_pinned_taskbar_apps,
             focus_dock_window,
             seek_media_position,
             get_media_thumbnail,

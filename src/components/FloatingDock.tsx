@@ -10,8 +10,21 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { api, isTauriEnv, safeListen } from "../lib/tauri";
-import type { AppSettings, DockWindowItem, PowerBatteryInfo } from "../types";
+import {
+  api,
+  cacheWindowIcons,
+  isTauriEnv,
+  matchPinnedWindow,
+  resolvePersonalizationVars,
+  safeListen,
+} from "../lib/tauri";
+import type {
+  AppSettings,
+  BarItemsConfig,
+  DockWindowItem,
+  PinnedTaskbarApp,
+  PowerBatteryInfo,
+} from "../types";
 
 interface FloatingDockProps {
   timeFormatted: string;
@@ -20,16 +33,27 @@ interface FloatingDockProps {
   onOpenModule: (mod: "launcher" | "settings" | "restore") => void;
 }
 
-function readSeparateDockActive(): boolean {
+const DEFAULT_BAR_ITEMS: BarItemsConfig = {
+  quickApps: true,
+  runningApps: true,
+  battery: true,
+  volume: true,
+  clock: true,
+};
+
+function readDockSettings(): { dockActive: boolean; barItems: BarItemsConfig } {
   try {
     const raw = localStorage.getItem("aethershell.settings.v1");
-    if (!raw) return false; // unifiedBar defaults to true
+    if (!raw) return { dockActive: false, barItems: DEFAULT_BAR_ITEMS };
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const dockEnabled = parsed.dockEnabled ?? true;
     const unifiedBar = parsed.unifiedBar ?? true;
-    return dockEnabled && !unifiedBar;
+    return {
+      dockActive: dockEnabled && !unifiedBar,
+      barItems: { ...DEFAULT_BAR_ITEMS, ...(parsed.barItems ?? {}) },
+    };
   } catch {
-    return false;
+    return { dockActive: false, barItems: DEFAULT_BAR_ITEMS };
   }
 }
 
@@ -39,15 +63,40 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   onToggleMute,
   onOpenModule,
 }) => {
+  const initialCfg = useRef(readDockSettings());
   const [windows, setWindows] = useState<DockWindowItem[]>([]);
+  const [pinnedApps, setPinnedApps] = useState<PinnedTaskbarApp[]>([]);
   const [power, setPower] = useState<PowerBatteryInfo | null>(null);
-  const [dockActive, setDockActive] = useState<boolean>(() => readSeparateDockActive());
+  const [dockActive, setDockActive] = useState<boolean>(initialCfg.current.dockActive);
+  const [barItems, setBarItems] = useState<BarItemsConfig>(initialCfg.current.barItems);
+  const iconCacheRef = useRef<Map<string, string>>(new Map());
   const lastWidthRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    api
+      .listPinnedTaskbarApps()
+      .then((apps) => {
+        if (Array.isArray(apps)) setPinnedApps(apps);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     safeListen<AppSettings>("aether://settings-changed", (next) => {
       setDockActive(Boolean(next?.dockEnabled) && !Boolean(next?.unifiedBar));
+      if (next?.barItems) setBarItems({ ...DEFAULT_BAR_ITEMS, ...next.barItems });
+      if (next) {
+        const vars = resolvePersonalizationVars(
+          next.accentColor ?? "silver",
+          next.fontFamily ?? "system",
+          next.theme ?? "dark"
+        );
+        document.documentElement.style.setProperty("--accent", vars.accent);
+        document.documentElement.style.setProperty("--accent-soft", vars.accentSoft);
+        document.documentElement.style.setProperty("--font-sans", vars.fontSans);
+      }
     }).then((fn) => {
       unlisten = fn;
     });
@@ -63,10 +112,12 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
         .listDockWindows()
         .then((list) => {
           if (cancelled) return;
-          setWindows(list);
+          const cached = cacheWindowIcons(list, iconCacheRef.current);
+          setWindows(cached);
           const screenMax = Math.min(1680, Math.floor((window.screen?.availWidth || 1920) * 0.88));
-          const base = 390;
-          const appsWidth = list.length > 0 ? list.length * 42 : 110;
+          const pinnedWidth = Math.max(3, pinnedApps.length) * 38;
+          const base = 270 + pinnedWidth;
+          const appsWidth = cached.length > 0 ? cached.length * 42 : 110;
           const dynamicWidth = Math.min(screenMax, Math.max(520, base + appsWidth));
           if (dynamicWidth !== lastWidthRef.current) {
             lastWidthRef.current = dynamicWidth;
@@ -94,7 +145,7 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
       window.clearInterval(winTimer);
       window.clearInterval(pwrTimer);
     };
-  }, [dockActive]);
+  }, [dockActive, pinnedApps.length]);
 
   const shortDate = new Intl.DateTimeFormat("es-ES", {
     day: "2-digit",
@@ -112,62 +163,95 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
         >
           <Command size={16} />
         </button>
-        <button
-          className="dock-btn"
-          onClick={() => api.launchAppTarget("explorer").catch(() => {})}
-          title="Explorador de Windows"
-        >
-          <Folder size={16} />
-        </button>
-        <button
-          className="dock-btn"
-          onClick={() => api.launchAppTarget("terminal").catch(() => {})}
-          title="Windows Terminal"
-        >
-          <Terminal size={16} />
-        </button>
-        <button
-          className="dock-btn"
-          onClick={() => api.launchAppTarget("browser").catch(() => {})}
-          title="Navegador web"
-        >
-          <Globe size={16} />
-        </button>
-
-        <span className="dock-sep" />
-
-        {/* Center: Live running Windows 11 apps with extracted .exe icons */}
-        <div className="dock-apps">
-          {windows.length > 0 ? (
-            windows.map((w) => {
-              const shortName = w.process_name.replace(/\.exe$/i, "") || w.title.slice(0, 2);
+        {barItems.quickApps && (
+          pinnedApps.length > 0 ? (
+            pinnedApps.map((app) => {
+              const matched = matchPinnedWindow(app, windows);
               return (
                 <button
-                  key={w.hwnd}
-                  className={`dock-btn ${w.is_foreground ? "is-fg" : ""} ${w.is_minimized ? "is-min" : ""}`}
-                  onClick={() => api.focusDockWindow(w.hwnd).catch(() => {})}
-                  title={`${w.title}${shortName ? ` · ${shortName}` : ""}`}
+                  key={app.target_path}
+                  className={`dock-btn ${matched ? (matched.is_foreground ? "is-fg" : "is-pinned-running") : ""}`}
+                  onClick={() => {
+                    if (matched) api.focusDockWindow(matched.hwnd).catch(() => {});
+                    else api.launchAppTarget(app.target_path).catch(() => {});
+                  }}
+                  title={app.name}
                 >
-                  {w.icon_data_url ? (
-                    <img className="dock-exe-icon" src={w.icon_data_url} alt="" />
+                  {app.icon_data_url ? (
+                    <img className="dock-exe-icon" src={app.icon_data_url} alt="" />
                   ) : (
                     <span style={{ fontSize: 11, fontWeight: 700 }}>
-                      {shortName.slice(0, 2).toUpperCase()}
+                      {app.name.slice(0, 2).toUpperCase()}
                     </span>
                   )}
-                  <span className="dock-active-dot" />
+                  {matched && <span className="dock-active-dot" />}
                 </button>
               );
             })
           ) : (
-            <span className="dock-empty-hint">Escritorio limpio</span>
-          )}
-        </div>
+            <>
+              <button
+                className="dock-btn"
+                onClick={() => api.launchAppTarget("explorer").catch(() => {})}
+                title="Explorador de Windows"
+              >
+                <Folder size={16} />
+              </button>
+              <button
+                className="dock-btn"
+                onClick={() => api.launchAppTarget("terminal").catch(() => {})}
+                title="Windows Terminal"
+              >
+                <Terminal size={16} />
+              </button>
+              <button
+                className="dock-btn"
+                onClick={() => api.launchAppTarget("browser").catch(() => {})}
+                title="Navegador web"
+              >
+                <Globe size={16} />
+              </button>
+            </>
+          )
+        )}
+
+        {barItems.runningApps && (
+          <>
+            <span className="dock-sep" />
+            {/* Center: Live running Windows 11 apps with extracted .exe icons */}
+            <div className="dock-apps">
+              {windows.length > 0 ? (
+                windows.map((w) => {
+                  const shortName = w.process_name.replace(/\.exe$/i, "") || w.title.slice(0, 2);
+                  return (
+                    <button
+                      key={w.hwnd}
+                      className={`dock-btn ${w.is_foreground ? "is-fg" : ""} ${w.is_minimized ? "is-min" : ""}`}
+                      onClick={() => api.focusDockWindow(w.hwnd).catch(() => {})}
+                      title={`${w.title}${shortName ? ` · ${shortName}` : ""}`}
+                    >
+                      {w.icon_data_url ? (
+                        <img className="dock-exe-icon" src={w.icon_data_url} alt="" />
+                      ) : (
+                        <span style={{ fontSize: 11, fontWeight: 700 }}>
+                          {shortName.slice(0, 2).toUpperCase()}
+                        </span>
+                      )}
+                      <span className="dock-active-dot" />
+                    </button>
+                  );
+                })
+              ) : (
+                <span className="dock-empty-hint">Escritorio limpio</span>
+              )}
+            </div>
+          </>
+        )}
 
         <span className="dock-sep" />
 
         {/* Right: System Tray (Battery, Mute, Clock/Date, Settings) */}
-        {power?.has_battery && (
+        {barItems.battery && power?.has_battery && (
           <span
             className="dock-tray-pill mono"
             title={`${power.device_label} · ${power.battery_percent}%${power.is_charging ? " (Cargando)" : ""}`}
@@ -176,17 +260,21 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
             <span>{power.battery_percent}%</span>
           </span>
         )}
-        <button
-          className="dock-btn"
-          onClick={onToggleMute}
-          title={isMuted ? "Activar sonido" : "Silenciar"}
-        >
-          {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-        </button>
-        <div className="dock-clock-group" title="Hora y fecha del sistema">
-          <span className="dock-clock mono">{timeFormatted}</span>
-          <span className="dock-date mono">{shortDate}</span>
-        </div>
+        {barItems.volume && (
+          <button
+            className="dock-btn"
+            onClick={onToggleMute}
+            title={isMuted ? "Activar sonido" : "Silenciar"}
+          >
+            {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
+          </button>
+        )}
+        {barItems.clock && (
+          <div className="dock-clock-group" title="Hora y fecha del sistema">
+            <span className="dock-clock mono">{timeFormatted}</span>
+            <span className="dock-date mono">{shortDate}</span>
+          </div>
+        )}
         <button
           className="dock-btn"
           onClick={() => onOpenModule("settings")}

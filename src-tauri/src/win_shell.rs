@@ -34,6 +34,13 @@ pub struct DockWindowItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedTaskbarApp {
+    pub name: String,
+    pub target_path: String,
+    pub icon_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowLayoutSnapshot {
     pub id: String,
     pub name: String,
@@ -97,11 +104,13 @@ mod platform {
         MonitorFromWindow, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
+    use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Shell::{
-        SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEINFOW, SHGFI_ICON,
+        SHGFI_LARGEICON,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyIcon, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos,
@@ -510,9 +519,80 @@ mod platform {
         (proc_name, ctx.title)
     }
 
+    unsafe fn hicon_to_data_url(
+        hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    ) -> Option<String> {
+        use std::io::Cursor;
+        if hicon.is_null() {
+            return None;
+        }
+        let mut icon_info: ICONINFO = std::mem::zeroed();
+        let ok_info = GetIconInfo(hicon, &mut icon_info) != 0;
+        let mut out: Option<String> = None;
+        if ok_info && !icon_info.hbmColor.is_null() {
+            let mut bmp: BITMAP = std::mem::zeroed();
+            if GetObjectW(
+                icon_info.hbmColor as _,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut bmp as *mut _ as _,
+            ) != 0
+                && bmp.bmWidth > 0
+                && bmp.bmHeight > 0
+            {
+                let w = bmp.bmWidth as u32;
+                let h = bmp.bmHeight as u32;
+                let mut bi: BITMAPINFO = std::mem::zeroed();
+                bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bi.bmiHeader.biWidth = bmp.bmWidth;
+                bi.bmiHeader.biHeight = -bmp.bmHeight; // top-down
+                bi.bmiHeader.biPlanes = 1;
+                bi.bmiHeader.biBitCount = 32;
+                bi.bmiHeader.biCompression = BI_RGB;
+                let mut pixels = vec![0u8; (w * h * 4) as usize];
+                let hdc = CreateCompatibleDC(std::ptr::null_mut());
+                if !hdc.is_null() {
+                    let rows = GetDIBits(
+                        hdc,
+                        icon_info.hbmColor,
+                        0,
+                        h,
+                        pixels.as_mut_ptr() as _,
+                        &mut bi,
+                        DIB_RGB_COLORS,
+                    );
+                    DeleteDC(hdc);
+                    if rows > 0 {
+                        for px in pixels.chunks_exact_mut(4) {
+                            px.swap(0, 2);
+                        }
+                        if let Some(img) = image::RgbaImage::from_raw(w, h, pixels) {
+                            let mut png_bytes = Vec::new();
+                            if img
+                                .write_to(
+                                    &mut Cursor::new(&mut png_bytes),
+                                    image::ImageFormat::Png,
+                                )
+                                .is_ok()
+                            {
+                                out = Some(crate::island_info::image_data_url(&png_bytes));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !icon_info.hbmColor.is_null() {
+            DeleteObject(icon_info.hbmColor as _);
+        }
+        if !icon_info.hbmMask.is_null() {
+            DeleteObject(icon_info.hbmMask as _);
+        }
+        DestroyIcon(hicon);
+        out
+    }
+
     fn extract_exe_icon_data_url(exe_path: &str) -> Option<String> {
         use std::collections::HashMap;
-        use std::io::Cursor;
         use std::sync::{Mutex, OnceLock};
 
         static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
@@ -532,6 +612,13 @@ mod platform {
                 phiconSmall: *mut windows_sys::Win32::UI::WindowsAndMessaging::HICON,
                 nIcons: u32,
             ) -> u32;
+            fn SHGetFileInfoW(
+                pszPath: *const u16,
+                dwFileAttributes: u32,
+                psfi: *mut SHFILEINFOW,
+                cbFileInfo: u32,
+                uFlags: u32,
+            ) -> usize;
         }
 
         let computed = unsafe {
@@ -539,73 +626,22 @@ mod platform {
             let mut hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON =
                 std::ptr::null_mut();
             let count = ExtractIconExW(wide.as_ptr(), 0, &mut hicon, std::ptr::null_mut(), 1);
-            if count == 0 || hicon.is_null() {
-                None
+            if count > 0 && !hicon.is_null() {
+                hicon_to_data_url(hicon)
             } else {
-                let mut icon_info: ICONINFO = std::mem::zeroed();
-                let ok_info = GetIconInfo(hicon, &mut icon_info) != 0;
-                let mut out: Option<String> = None;
-                if ok_info && !icon_info.hbmColor.is_null() {
-                    let mut bmp: BITMAP = std::mem::zeroed();
-                    if GetObjectW(
-                        icon_info.hbmColor as _,
-                        std::mem::size_of::<BITMAP>() as i32,
-                        &mut bmp as *mut _ as _,
-                    ) != 0
-                        && bmp.bmWidth > 0
-                        && bmp.bmHeight > 0
-                    {
-                        let w = bmp.bmWidth as u32;
-                        let h = bmp.bmHeight as u32;
-                        let mut bi: BITMAPINFO = std::mem::zeroed();
-                        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                        bi.bmiHeader.biWidth = bmp.bmWidth;
-                        bi.bmiHeader.biHeight = -bmp.bmHeight; // top-down
-                        bi.bmiHeader.biPlanes = 1;
-                        bi.bmiHeader.biBitCount = 32;
-                        bi.bmiHeader.biCompression = BI_RGB;
-                        let mut pixels = vec![0u8; (w * h * 4) as usize];
-                        let hdc = CreateCompatibleDC(std::ptr::null_mut());
-                        if !hdc.is_null() {
-                            let rows = GetDIBits(
-                                hdc,
-                                icon_info.hbmColor,
-                                0,
-                                h,
-                                pixels.as_mut_ptr() as _,
-                                &mut bi,
-                                DIB_RGB_COLORS,
-                            );
-                            DeleteDC(hdc);
-                            if rows > 0 {
-                                // BGRA -> RGBA
-                                for px in pixels.chunks_exact_mut(4) {
-                                    px.swap(0, 2);
-                                }
-                                if let Some(img) = image::RgbaImage::from_raw(w, h, pixels) {
-                                    let mut png_bytes = Vec::new();
-                                    if img
-                                        .write_to(
-                                            &mut Cursor::new(&mut png_bytes),
-                                            image::ImageFormat::Png,
-                                        )
-                                        .is_ok()
-                                    {
-                                        out = Some(crate::island_info::image_data_url(&png_bytes));
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let mut shfi: SHFILEINFOW = std::mem::zeroed();
+                let ok = SHGetFileInfoW(
+                    wide.as_ptr(),
+                    0,
+                    &mut shfi,
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_LARGEICON,
+                );
+                if ok != 0 && !shfi.hIcon.is_null() {
+                    hicon_to_data_url(shfi.hIcon)
+                } else {
+                    None
                 }
-                if !icon_info.hbmColor.is_null() {
-                    DeleteObject(icon_info.hbmColor as _);
-                }
-                if !icon_info.hbmMask.is_null() {
-                    DeleteObject(icon_info.hbmMask as _);
-                }
-                DestroyIcon(hicon);
-                out
             }
         };
 
@@ -613,6 +649,84 @@ mod platform {
             g.insert(exe_path.to_string(), computed.clone());
         }
         computed
+    }
+
+    pub fn list_pinned_taskbar_apps() -> Vec<PinnedTaskbarApp> {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        static PINNED_CACHE: OnceLock<Mutex<(Instant, Vec<PinnedTaskbarApp>)>> = OnceLock::new();
+        let cache = PINNED_CACHE.get_or_init(|| {
+            Mutex::new((
+                Instant::now() - Duration::from_secs(60),
+                Vec::new(),
+            ))
+        });
+        if let Ok(guard) = cache.lock() {
+            if guard.0.elapsed() < Duration::from_secs(30) && !guard.1.is_empty() {
+                return guard.1.clone();
+            }
+        }
+
+        let mut items = Vec::new();
+        if let Some(appdata) = dirs::data_dir() {
+            let dir = appdata
+                .join("Microsoft")
+                .join("Internet Explorer")
+                .join("Quick Launch")
+                .join("User Pinned")
+                .join("TaskBar");
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|ext| ext.eq_ignore_ascii_case("lnk"))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                paths.sort();
+
+                for lnk_path in paths {
+                    let name = lnk_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if name.trim().is_empty() || name.eq_ignore_ascii_case("AetherShell") {
+                        continue;
+                    }
+                    let resolved = std::fs::read(&lnk_path)
+                        .ok()
+                        .and_then(|bytes| parse_lnk_local_base_path(&bytes));
+                    let target_path = resolved
+                        .clone()
+                        .unwrap_or_else(|| lnk_path.to_string_lossy().to_string());
+                    let icon_data_url = resolved
+                        .as_deref()
+                        .and_then(extract_exe_icon_data_url)
+                        .or_else(|| extract_exe_icon_data_url(&lnk_path.to_string_lossy()));
+
+                    items.push(PinnedTaskbarApp {
+                        name,
+                        target_path,
+                        icon_data_url,
+                    });
+                }
+            }
+        }
+
+        if let Ok(mut guard) = cache.lock() {
+            *guard = (Instant::now(), items.clone());
+        }
+        items
+    }
+
+    pub fn trim_process_working_set() {
+        unsafe {
+            let _ = EmptyWorkingSet(GetCurrentProcess());
+        }
     }
 
     pub fn list_dock_windows() -> Vec<DockWindowItem> {
@@ -714,7 +828,12 @@ mod platform {
             "browser" => ("cmd.exe", vec!["/c", "start", "", "https://"]),
             "lock" => ("rundll32.exe", vec!["user32.dll,LockWorkStation"]),
             _ => {
-                if target.starts_with("http://") || target.starts_with("https://") {
+                if target.starts_with("http://")
+                    || target.starts_with("https://")
+                    || std::path::Path::new(target).exists()
+                    || target.to_lowercase().ends_with(".exe")
+                    || target.to_lowercase().ends_with(".lnk")
+                {
                     ("cmd.exe", vec!["/c", "start", "", target])
                 } else {
                     return Err(format!("Destino no reconocido: {target}"));
@@ -741,6 +860,10 @@ mod platform {
     pub fn list_dock_windows() -> Vec<DockWindowItem> {
         Vec::new()
     }
+    pub fn list_pinned_taskbar_apps() -> Vec<PinnedTaskbarApp> {
+        Vec::new()
+    }
+    pub fn trim_process_working_set() {}
     pub fn focus_or_toggle_window(_hwnd_raw: isize) -> Result<(), String> {
         Ok(())
     }
@@ -786,9 +909,63 @@ mod platform {
 pub use platform::{
     capture_windows, cursor_position, detect_fullscreen_or_game, find_process_and_title_by_pid,
     focus_or_toggle_window, hide_taskbar, is_fast_boot_enabled, is_taskbar_hidden,
-    launch_system_target, list_dock_windows, restore_taskbar, restore_taskbar_if_hidden,
-    restore_windows, set_fast_boot, set_topmost_rect_no_activate, set_windows_taskbar_light_theme,
+    launch_system_target, list_dock_windows, list_pinned_taskbar_apps, restore_taskbar,
+    restore_taskbar_if_hidden, restore_windows, set_fast_boot, set_topmost_rect_no_activate,
+    set_windows_taskbar_light_theme, trim_process_working_set,
 };
+
+/// Parses MS-SHLLINK (.lnk) binary data to extract `LocalBasePath` / `LocalBasePathUnicode`.
+pub fn parse_lnk_local_base_path(data: &[u8]) -> Option<String> {
+    if data.len() < 76 || data[0..4] != [0x4C, 0x00, 0x00, 0x00] {
+        return None;
+    }
+    let flags = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    let mut pos = 76usize;
+    if (flags & 0x01) != 0 {
+        if pos + 2 > data.len() {
+            return None;
+        }
+        let id_list_size = u16::from_le_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
+        pos += 2 + id_list_size;
+    }
+    if (flags & 0x02) == 0 || pos + 28 > data.len() {
+        return None;
+    }
+    let link_info_size = u32::from_le_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
+    let link_info_hdr = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+    let link_info_flags = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().ok()?);
+    if (link_info_flags & 0x01) == 0 || pos + link_info_size > data.len() {
+        return None;
+    }
+    if link_info_hdr >= 0x24 && pos + 32 <= data.len() {
+        let off_u = u32::from_le_bytes(data[pos + 28..pos + 32].try_into().ok()?) as usize;
+        if off_u > 0 && pos + off_u < pos + link_info_size {
+            let slice = &data[pos + off_u..pos + link_info_size];
+            let mut u16s = Vec::new();
+            for pair in slice.chunks_exact(2) {
+                let ch = u16::from_le_bytes([pair[0], pair[1]]);
+                if ch == 0 {
+                    break;
+                }
+                u16s.push(ch);
+            }
+            let s = String::from_utf16_lossy(&u16s);
+            if !s.trim().is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    let off_a = u32::from_le_bytes(data[pos + 16..pos + 20].try_into().ok()?) as usize;
+    if off_a > 0 && pos + off_a < pos + link_info_size {
+        let slice = &data[pos + off_a..pos + link_info_size];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        let s = String::from_utf8_lossy(&slice[..end]).to_string();
+        if !s.trim().is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {

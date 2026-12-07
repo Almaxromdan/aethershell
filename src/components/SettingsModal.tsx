@@ -6,14 +6,17 @@ import {
   EyeOff,
   MemoryStick,
   Moon,
+  Palette,
   Power,
   Settings,
+  Sliders,
   Sun,
   X,
 } from "lucide-react";
-import { api, isTauriEnv } from "../lib/tauri";
+import { ACCENT_PRESETS, api, FONT_PRESETS, isTauriEnv } from "../lib/tauri";
 import type {
   AppSettings,
+  BarItemsConfig,
   IslandEdge,
   IslandTab,
   RamPurgeReport,
@@ -23,8 +26,14 @@ import type {
 const EDGE_OPTIONS: Array<{ id: IslandEdge; label: string; hint: string }> = [
   { id: "top", label: "Arriba", hint: "Notch superior (estilo iPhone)" },
   { id: "bottom", label: "Abajo", hint: "Pegada al borde inferior" },
-  { id: "left", label: "Izquierda", hint: "Píldora vertical lateral" },
-  { id: "right", label: "Derecha", hint: "Píldora vertical lateral" },
+];
+
+const BAR_ITEM_LABELS: Array<{ key: keyof BarItemsConfig; label: string; hint: string }> = [
+  { key: "quickApps", label: "Apps rápidas y ancladas", hint: "Inicio, accesos rápidos y apps fijadas de Windows 11" },
+  { key: "runningApps", label: "Ventanas abiertas", hint: "Iconos de programas activos en ejecución" },
+  { key: "battery", label: "Batería", hint: "Indicador de carga y porcentaje" },
+  { key: "volume", label: "Volumen", hint: "Botón rápido para silenciar o activar audio" },
+  { key: "clock", label: "Reloj y fecha", hint: "Hora y fecha del sistema en la derecha" },
 ];
 
 interface SettingsModalProps {
@@ -54,8 +63,19 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
   onRequestRestoreWin11,
   onClose,
 }) => {
+  const [section, setSection] = useState<"general" | "personalization">("general");
   const [purgeReport, setPurgeReport] = useState<RamPurgeReport | null>(null);
   const [purging, setPurging] = useState(false);
+
+  const toggleBarItem = (key: keyof BarItemsConfig) => {
+    onUpdateSettings({
+      ...settings,
+      barItems: {
+        ...settings.barItems,
+        [key]: !settings.barItems[key],
+      },
+    });
+  };
 
   const moveTab = (index: number, delta: -1 | 1) => {
     const nextOrder = [...settings.tabOrder];
@@ -94,12 +114,131 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
             <Settings size={18} />
             <strong style={{ fontSize: 15 }}>Configuración de AetherShell</strong>
           </div>
-          <button className="btn-ghost" onClick={onClose}>
-            <X size={15} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className={`island-tab-btn ${section === "general" ? "active" : ""}`}
+              onClick={() => setSection("general")}
+            >
+              <Sliders size={13} /> General
+            </button>
+            <button
+              type="button"
+              className={`island-tab-btn ${section === "personalization" ? "active" : ""}`}
+              onClick={() => setSection("personalization")}
+            >
+              <Palette size={13} /> Personalización
+            </button>
+            <button className="btn-ghost" onClick={onClose}>
+              <X size={15} />
+            </button>
+          </div>
         </div>
 
         <div className="modal-body">
+          {section === "personalization" ? (
+            <>
+              <div>
+                <div className="widget-title" style={{ marginBottom: 8 }}>
+                  Color de acento
+                </div>
+                <div className="accent-swatch-grid">
+                  {ACCENT_PRESETS.map((preset) => {
+                    const active = settings.accentColor === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        className={`profile-tile accent-tile ${active ? "active" : ""}`}
+                        onClick={() => onUpdateSettings({ ...settings, accentColor: preset.id })}
+                      >
+                        <span className="accent-dot" style={{ background: preset.swatch }} />
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>{preset.label}</span>
+                      </button>
+                    );
+                  })}
+                  <label className="profile-tile accent-tile" style={{ cursor: "pointer" }}>
+                    <input
+                      type="color"
+                      value={
+                        /^#[0-9a-fA-F]{6}$/.test(settings.accentColor)
+                          ? settings.accentColor
+                          : "#3b82f6"
+                      }
+                      onChange={(e) => onUpdateSettings({ ...settings, accentColor: e.target.value })}
+                      style={{ width: 20, height: 20, border: "none", background: "transparent", padding: 0, cursor: "pointer" }}
+                    />
+                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>Personalizado</span>
+                  </label>
+                </div>
+              </div>
+
+              <div>
+                <div className="widget-title" style={{ marginBottom: 8 }}>
+                  Tipografía de la interfaz
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  {FONT_PRESETS.map((font) => (
+                    <button
+                      key={font.id}
+                      type="button"
+                      className={`profile-tile ${settings.fontFamily === font.id ? "active" : ""}`}
+                      style={{ fontFamily: font.css }}
+                      onClick={() => onUpdateSettings({ ...settings, fontFamily: font.id })}
+                    >
+                      <div className="profile-tile-name">{font.label}</div>
+                      <div className="profile-tile-sub">Aa Bb Cc · 12:45 · 100%</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="widget-title" style={{ marginBottom: 8 }}>
+                  Elementos visibles en la barra
+                </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {BAR_ITEM_LABELS.map((item) => (
+                    <div key={item.key} className="list-card" style={{ padding: "8px 12px" }}>
+                      <div>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>{item.label}</div>
+                        <div className="muted">{item.hint}</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.barItems[item.key]}
+                        onChange={() => toggleBarItem(item.key)}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="widget-title" style={{ marginBottom: 8 }}>
+                  Comportamiento de la barra unificada
+                </div>
+                <div className="list-card">
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>
+                      Auto-ocultar barra unificada al salir el cursor
+                    </div>
+                    <div className="muted">
+                      Contrae la cápsula inferior a una píldora discreta de 10 px hasta que acerques el cursor
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoHideUnifiedBar}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, autoHideUnifiedBar: e.target.checked })
+                    }
+                  />
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
           {/* Appearance: Dark Pure Black vs Light Glass + Transparency */}
           <div>
             <div className="widget-title" style={{ marginBottom: 8 }}>
@@ -324,6 +463,8 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
           </div>
+            </>
+          )}
         </div>
       </div>
     </div>
