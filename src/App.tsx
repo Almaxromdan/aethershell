@@ -786,8 +786,19 @@ export function App() {
 
   const handleMediaAction = async (action: "play_pause" | "next" | "prev") => {
     if (!isTauriEnv()) return;
-    await api.controlMedia(action).catch(() => {});
-    window.setTimeout(() => api.getIslandLive().then(applyLive).catch(() => {}), 350);
+    if (action === "play_pause") {
+      setLiveState((prev) => ({
+        ...prev,
+        media: { ...prev.media, is_playing: !prev.media.is_playing },
+      }));
+    }
+    try {
+      await api.controlMedia(action);
+    } catch (err) {
+      pushToast(`Error multimedia: ${String(err)}`, 2800);
+    }
+    window.setTimeout(() => api.getIslandLive().then(applyLive).catch(() => {}), 200);
+    window.setTimeout(() => api.getIslandLive().then(applyLive).catch(() => {}), 650);
   };
 
   const commitSeek = (seconds: number | null) => {
@@ -1244,13 +1255,37 @@ export function App() {
 
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                     <div className="island-media-controls" style={{ flex: 1 }}>
-                      <button className="media-ctrl-btn" onClick={() => handleMediaAction("prev")} title="Anterior">
+                      <button
+                        type="button"
+                        className="media-ctrl-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleMediaAction("prev");
+                        }}
+                        title="Anterior"
+                      >
                         <SkipBack size={15} />
                       </button>
-                      <button className="media-ctrl-btn primary" onClick={() => handleMediaAction("play_pause")} title="Reproducir / Pausar">
+                      <button
+                        type="button"
+                        className="media-ctrl-btn primary"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleMediaAction("play_pause");
+                        }}
+                        title="Reproducir / Pausar"
+                      >
                         {media.is_playing ? <Pause size={17} /> : <Play size={17} />}
                       </button>
-                      <button className="media-ctrl-btn" onClick={() => handleMediaAction("next")} title="Siguiente">
+                      <button
+                        type="button"
+                        className="media-ctrl-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleMediaAction("next");
+                        }}
+                        title="Siguiente"
+                      >
                         <SkipForward size={15} />
                       </button>
                     </div>

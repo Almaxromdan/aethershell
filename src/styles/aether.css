@@ -27,12 +27,14 @@
   --meter-track: rgba(255, 255, 255, 0.14);
   --meter-fill: linear-gradient(90deg, #a1a1aa, #fafafa);
   --shadow: 0 14px 38px rgba(0, 0, 0, 0.5);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   --ios-red: #ff453a;
   --ios-green: #30d158;
   --ios-orange: #ff9f0a;
   --radius-md: 14px;
   --glass-blur: blur(28px) saturate(165%);
-  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 [data-theme="light"] {
@@ -61,6 +63,7 @@
   --meter-track: rgba(0, 0, 0, 0.1);
   --meter-fill: linear-gradient(90deg, #52525b, #1c1c1e);
   --shadow: 0 12px 32px rgba(15, 23, 42, 0.22);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.85);
 }
 
 *,
@@ -116,11 +119,11 @@ pre {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow), var(--glass-specular);
   color: var(--text-primary);
   overflow: hidden;
   will-change: transform, opacity;
-  transition: border-color 0.22s ease;
+  transition: border-color 0.22s var(--ease-ios), box-shadow 0.28s var(--ease-ios);
 }
 
 .island-pill.edge-top {
@@ -175,7 +178,7 @@ pre {
   flex-direction: column;
   justify-content: space-between;
   gap: 10px;
-  animation: deployH 0.38s var(--ease-spring) forwards;
+  animation: deployH 0.36s var(--ease-spring) forwards;
 }
 .island-pill.is-expanded.is-vertical {
   animation-name: deployV;
@@ -569,17 +572,21 @@ pre {
   border-radius: 50%;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
+  box-shadow: var(--glass-specular);
   color: var(--text-primary);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   will-change: transform;
-  transition: transform 0.18s var(--ease-spring), border-color 0.16s ease;
+  transition: transform 0.22s var(--ease-spring), border-color 0.18s ease, background 0.18s ease;
 }
 .media-ctrl-btn:hover {
-  transform: scale(1.08);
+  transform: scale(1.1);
   border-color: var(--border-active);
+}
+.media-ctrl-btn:active {
+  transform: scale(0.93);
 }
 .media-ctrl-btn.primary {
   width: 40px;
@@ -798,9 +805,9 @@ pre {
   -webkit-backdrop-filter: blur(32px) saturate(175%);
   border: 1px solid var(--border-subtle);
   border-radius: 24px;
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow), var(--glass-specular);
   overflow: hidden;
-  animation: scaleUp 0.26s var(--ease-spring) forwards;
+  animation: scaleUp 0.28s var(--ease-spring) forwards;
 }
 .modal-panel.spotlight-glass {
   background: var(--bg-spotlight);
@@ -1142,7 +1149,7 @@ pre {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow), var(--glass-specular);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1187,11 +1194,14 @@ pre {
   cursor: pointer;
   flex-shrink: 0;
   will-change: transform;
-  transition: transform 0.18s var(--ease-spring), border-color 0.16s ease, opacity 0.16s ease;
+  transition: transform 0.22s var(--ease-spring), border-color 0.18s ease, background 0.18s ease, opacity 0.18s ease;
 }
 .dock-btn:hover {
   transform: translateY(-3px) scale(1.08);
   border-color: var(--border-active);
+}
+.dock-btn:active {
+  transform: scale(0.94);
 }
 .dock-btn-start {
   background: var(--active-bg);
@@ -1336,6 +1346,30 @@ pre {
   border-radius: 26px !important;
   border-bottom: 1px solid var(--border-subtle) !important;
   flex-shrink: 0;
+  animation: unifiedDrawerIn 0.34s var(--ease-spring) forwards !important;
+}
+.unified-drawer.is-collapsing {
+  animation: unifiedDrawerOut 0.22s var(--ease-ios) forwards !important;
+}
+@keyframes unifiedDrawerIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes unifiedDrawerOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(12px) scale(0.96);
+  }
 }
 .unified-bar-capsule {
   width: 100%;
@@ -1346,12 +1380,13 @@ pre {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow), var(--glass-specular);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-shrink: 0;
+  transition: border-color 0.22s var(--ease-ios), box-shadow 0.28s var(--ease-ios);
 }
 .unified-bar-left {
   display: flex;
@@ -1379,14 +1414,18 @@ pre {
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
+  box-shadow: var(--glass-specular);
   color: var(--text-primary);
   cursor: pointer;
   flex-shrink: 0;
   will-change: transform;
-  transition: transform 0.18s var(--ease-spring), border-color 0.16s ease, background 0.16s ease;
+  transition: transform 0.22s var(--ease-spring), border-color 0.18s ease, background 0.18s ease, box-shadow 0.24s ease;
 }
 .unified-island-center:hover,
 .unified-island-center.is-open {
   border-color: var(--border-active);
   background: var(--active-bg);
+}
+.unified-island-center:active {
+  transform: scale(0.96);
 }

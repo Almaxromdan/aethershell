@@ -441,9 +441,8 @@ mod platform {
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_MEDIA_NEXT_TRACK,
-        VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+        keybd_event, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
+        VK_MEDIA_PREV_TRACK,
     };
 
     static SMTC_COOLDOWN_UNTIL: std::sync::atomic::AtomicU64 =
@@ -496,7 +495,7 @@ mod platform {
                 return None;
             }
         };
-        let mgr = await_async!(op, 350);
+        let mgr = await_async!(op, 600);
         if mgr.is_none() {
             SMTC_COOLDOWN_UNTIL.store(now_epoch_secs() + 30, Ordering::Relaxed);
         } else {
@@ -914,17 +913,17 @@ mod platform {
                     "play_pause" => session
                         .TryTogglePlayPauseAsync()
                         .ok()
-                        .and_then(|o| await_async!(o, 250))
+                        .and_then(|o| await_async!(o, 400))
                         .unwrap_or(false),
                     "next" => session
                         .TrySkipNextAsync()
                         .ok()
-                        .and_then(|o| await_async!(o, 250))
+                        .and_then(|o| await_async!(o, 400))
                         .unwrap_or(false),
                     "prev" => session
                         .TrySkipPreviousAsync()
                         .ok()
-                        .and_then(|o| await_async!(o, 250))
+                        .and_then(|o| await_async!(o, 400))
                         .unwrap_or(false),
                     _ => false,
                 };
@@ -935,44 +934,14 @@ mod platform {
         }
 
         let vk = match action {
-            "play_pause" => VK_MEDIA_PLAY_PAUSE,
-            "next" => VK_MEDIA_NEXT_TRACK,
-            "prev" => VK_MEDIA_PREV_TRACK,
+            "play_pause" => VK_MEDIA_PLAY_PAUSE as u8,
+            "next" => VK_MEDIA_NEXT_TRACK as u8,
+            "prev" => VK_MEDIA_PREV_TRACK as u8,
             _ => return Err(format!("Acción multimedia desconocida: {action}")),
         };
         unsafe {
-            let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16;
-            let inputs = [
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: scan,
-                            dwFlags: KEYEVENTF_EXTENDEDKEY,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-                INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: vk,
-                            wScan: scan,
-                            dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                },
-            ];
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                std::mem::size_of::<INPUT>() as i32,
-            );
+            keybd_event(vk, 0, 0, 0);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
         }
         Ok(())
     }
