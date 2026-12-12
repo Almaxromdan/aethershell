@@ -269,8 +269,51 @@ pub fn detect_app_brand(source_raw: &str, title: &str, artist: &str) -> String {
     "music".into()
 }
 
+/// Strips browser tab audio-indicator suffixes/icons (e.g. " - Audio playing", " - Reproduciendo audio", "🔊").
+pub fn strip_tab_audio_suffix(raw: &str) -> String {
+    let mut t = raw
+        .trim()
+        .trim_start_matches(['🔊', '🔇'])
+        .trim_end_matches(['🔊', '🔇'])
+        .trim()
+        .to_string();
+
+    let audio_suffixes = [
+        " - audio playing",
+        " - reproduciendo audio",
+        " - audio muted",
+        " - audio silenciado",
+        " - playing audio",
+        " - muted",
+    ];
+    loop {
+        let lower = t.to_lowercase();
+        let mut stripped_any = false;
+        for suf in audio_suffixes {
+            if lower.ends_with(suf) {
+                let new_len = t.len().saturating_sub(suf.len());
+                t = t[..new_len].trim().to_string();
+                stripped_any = true;
+                break;
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    t
+}
+
+pub fn tab_has_audio_indicator(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    raw.contains('🔊')
+        || lower.contains("audio playing")
+        || lower.contains("reproduciendo audio")
+        || lower.contains("playing audio")
+}
+
 pub fn clean_browser_media_title(raw_title: &str) -> (String, Option<&'static str>) {
-    let mut t = raw_title.trim().to_string();
+    let mut t = strip_tab_audio_suffix(raw_title);
     let browser_suffixes = [
         " - Google Chrome",
         " - Brave",
@@ -288,6 +331,7 @@ pub fn clean_browser_media_title(raw_title: &str) -> (String, Option<&'static st
             break;
         }
     }
+    t = strip_tab_audio_suffix(&t);
     if let Some(stripped) = t.strip_suffix(" - YouTube Music") {
         return (stripped.trim().to_string(), Some("YouTube Music"));
     }
@@ -295,6 +339,50 @@ pub fn clean_browser_media_title(raw_title: &str) -> (String, Option<&'static st
         return (stripped.trim().to_string(), Some("YouTube"));
     }
     (t, None)
+}
+
+/// Finds the best matching background media tab index from a list of browser `TabItem` names.
+pub fn find_matching_background_tab_index(
+    tab_names: &[String],
+    remembered_title: Option<&str>,
+) -> Option<usize> {
+    let rem_lower = remembered_title
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut best: Option<(u8, usize)> = None;
+
+    for (idx, raw) in tab_names.iter().enumerate() {
+        let stripped = strip_tab_audio_suffix(raw);
+        let (cleaned, _) = clean_browser_media_title(&stripped);
+        let cleaned_lower = cleaned.to_lowercase();
+        let has_audio = tab_has_audio_indicator(raw);
+        let tscore = score_media_window_title(&stripped);
+
+        let matches_remembered = rem_lower
+            .as_ref()
+            .map(|r| !cleaned_lower.is_empty() && (cleaned_lower == *r || cleaned_lower.contains(r) || r.contains(&cleaned_lower)))
+            .unwrap_or(false);
+
+        let score = if matches_remembered && has_audio {
+            6
+        } else if matches_remembered {
+            5
+        } else if has_audio && tscore >= 2 {
+            4
+        } else if tscore >= 2 {
+            3
+        } else if has_audio {
+            2
+        } else {
+            0
+        };
+
+        if score > 0 && best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, idx));
+        }
+    }
+
+    best.map(|(_, idx)| idx)
 }
 
 fn score_media_window_title(title: &str) -> u8 {
@@ -989,9 +1077,162 @@ mod platform {
         ctx.items
     }
 
+    fn find_top_external_window() -> isize {
+        let own_pid = std::process::id();
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible,
+        };
+
+        struct Ctx {
+            own_pid: u32,
+            found: isize,
+        }
+
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return TRUE;
+            }
+            if GetWindowTextLengthW(hwnd) <= 0 {
+                return TRUE;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let ctx = &mut *(lparam as *mut Ctx);
+            if pid == 0 || pid == ctx.own_pid {
+                return TRUE;
+            }
+            let title = get_hwnd_title(hwnd as isize);
+            if title.is_empty() || title == "Program Manager" {
+                return TRUE;
+            }
+            ctx.found = hwnd as isize;
+            0 // FALSE: stop at topmost external window
+        }
+
+        let mut ctx = Ctx { own_pid, found: 0 };
+        unsafe {
+            EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM);
+        }
+        ctx.found
+    }
+
+    fn restore_foreground_hwnd(hwnd: isize) {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+        if is_window_valid(hwnd) {
+            unsafe {
+                SetForegroundWindow(hwnd as HWND);
+            }
+        }
+    }
+
+    fn uia_find_browser_tabs(
+        hwnd: isize,
+    ) -> Vec<(windows::Win32::UI::Accessibility::IUIAutomationElement, String, bool)> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationLegacyIAccessiblePattern,
+            IUIAutomationSelectionItemPattern, TreeScope_Descendants, UIA_ControlTypePropertyId,
+            UIA_LegacyIAccessiblePatternId, UIA_SelectionItemPatternId, UIA_TabItemControlTypeId,
+        };
+
+        init_winrt_mta();
+        let mut out = Vec::new();
+        unsafe {
+            let Ok(uia): Result<IUIAutomation, _> =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+            else {
+                return out;
+            };
+            let Ok(root) = uia.ElementFromHandle(HWND(hwnd as *mut _)) else {
+                return out;
+            };
+            let var = VARIANT::from(UIA_TabItemControlTypeId.0);
+            let Ok(cond) = uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &var) else {
+                return out;
+            };
+            let Ok(arr) = root.FindAll(TreeScope_Descendants, &cond) else {
+                return out;
+            };
+            let len = arr.Length().unwrap_or(0);
+            for i in 0..len {
+                let Ok(el) = arr.GetElement(i) else {
+                    continue;
+                };
+                let name = el
+                    .CurrentName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let selected = el
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                    .ok()
+                    .and_then(|p| p.CurrentIsSelected().ok())
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+                    || el
+                        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                            UIA_LegacyIAccessiblePatternId,
+                        )
+                        .ok()
+                        .and_then(|p| p.CurrentState().ok())
+                        .map(|st| (st & 0x2) != 0)
+                        .unwrap_or(false);
+                out.push((el, name, selected));
+            }
+        }
+        out
+    }
+
+    fn activate_uia_tab(el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> bool {
+        use windows::Win32::UI::Accessibility::{
+            IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
+            UIA_LegacyIAccessiblePatternId, UIA_SelectionItemPatternId,
+        };
+        unsafe {
+            if let Ok(pat) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            ) {
+                if pat.DoDefaultAction().is_ok() {
+                    return true;
+                }
+            }
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            {
+                if pat.Select().is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn find_background_media_tab_title(hwnd: isize, remembered_title: Option<&str>) -> Option<String> {
+        let tabs = uia_find_browser_tabs(hwnd);
+        if tabs.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = tabs.iter().map(|(_, n, _)| n.clone()).collect();
+        let idx = find_matching_background_tab_index(&names, remembered_title)?;
+        Some(strip_tab_audio_suffix(&names[idx]))
+    }
+
     fn resolve_media_window_hwnd_and_title(pid: u32, proc_name: &str) -> (isize, String) {
         if let Some((hwnd, _, title)) = enum_visible_windows(None, Some(pid)).into_iter().next() {
-            return (hwnd, title);
+            if !is_browser_process(proc_name) || score_media_window_title(&title) >= 2 {
+                return (hwnd, title);
+            }
         }
         if proc_name.trim().is_empty() {
             return (0, String::new());
@@ -1007,7 +1248,15 @@ mod platform {
                 }
             }
         }
-        best.map(|(_, h, t)| (h, t)).unwrap_or((0, String::new()))
+        if let Some((score, hwnd, title)) = best {
+            if is_browser_process(proc_name) && score < 2 {
+                if let Some(bg_tab_title) = find_background_media_tab_title(hwnd, None) {
+                    return (hwnd, bg_tab_title);
+                }
+            }
+            return (hwnd, title);
+        }
+        (0, String::new())
     }
 
     fn find_best_media_window_for_proc(proc_name: &str) -> Option<(isize, String)> {
@@ -1389,7 +1638,15 @@ mod platform {
             }
         }
 
+        let prev_external_hwnd = find_top_external_window();
+        let remembered_title = remembered_media_lock()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.media.title.clone()));
+
         let mut active_hwnd: isize = 0;
+        let mut captured_updated_title: Option<String> = None;
+
         if let Some((mut hwnd, proc_name)) = target {
             if is_browser_process(&proc_name) {
                 let mut live_title = get_hwnd_title(hwnd);
@@ -1402,13 +1659,72 @@ mod platform {
                     }
                 }
                 active_hwnd = hwnd;
+
                 if score_media_window_title(&live_title) >= 2 {
+                    // Case A: Media tab is already active
                     focus_hwnd_for_shortcut(hwnd);
                     let keys = shortcut_keys_for_target(&proc_name, &live_title, action);
                     send_key_combo(&keys);
+                    if prev_external_hwnd != 0 && prev_external_hwnd != hwnd {
+                        std::thread::sleep(Duration::from_millis(35));
+                        restore_foreground_hwnd(prev_external_hwnd);
+                    }
                 } else {
-                    let _ = send_appcommand_to_hwnd(hwnd, cmd);
-                    send_global_media_key(action);
+                    // Case B: Media is in a background browser tab -> switch via UIA, actuate, switch back!
+                    let tabs = uia_find_browser_tabs(hwnd);
+                    let tab_names: Vec<String> = tabs.iter().map(|(_, n, _)| n.clone()).collect();
+                    let orig_idx = tabs
+                        .iter()
+                        .position(|(_, _, sel)| *sel)
+                        .or_else(|| {
+                            let prefix = clean_browser_media_title(&live_title).0.to_lowercase();
+                            if prefix.is_empty() {
+                                None
+                            } else {
+                                tab_names
+                                    .iter()
+                                    .position(|n| n.to_lowercase().contains(&prefix))
+                            }
+                        });
+                    let media_idx =
+                        find_matching_background_tab_index(&tab_names, remembered_title.as_deref());
+
+                    if let Some(m_idx) = media_idx {
+                        focus_hwnd_for_shortcut(hwnd);
+                        if activate_uia_tab(&tabs[m_idx].0) {
+                            std::thread::sleep(Duration::from_millis(50));
+                            let new_live_title = get_hwnd_title(hwnd);
+                            if score_media_window_title(&new_live_title) >= 2 {
+                                let keys =
+                                    shortcut_keys_for_target(&proc_name, &new_live_title, action);
+                                send_key_combo(&keys);
+                                if action == "next" || action == "prev" {
+                                    std::thread::sleep(Duration::from_millis(140));
+                                    let updated = get_hwnd_title(hwnd);
+                                    if score_media_window_title(&updated) >= 2 {
+                                        captured_updated_title = Some(updated);
+                                    }
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(45));
+                                }
+                            }
+                            if let Some(o_idx) = orig_idx {
+                                if o_idx != m_idx {
+                                    let _ = activate_uia_tab(&tabs[o_idx].0);
+                                }
+                            }
+                            if prev_external_hwnd != 0 && prev_external_hwnd != hwnd {
+                                std::thread::sleep(Duration::from_millis(20));
+                                restore_foreground_hwnd(prev_external_hwnd);
+                            }
+                        } else {
+                            let _ = send_appcommand_to_hwnd(hwnd, cmd);
+                            send_global_media_key(action);
+                        }
+                    } else {
+                        let _ = send_appcommand_to_hwnd(hwnd, cmd);
+                        send_global_media_key(action);
+                    }
                 }
             } else {
                 active_hwnd = hwnd;
@@ -1417,6 +1733,10 @@ mod platform {
                     focus_hwnd_for_shortcut(hwnd);
                     let keys = shortcut_keys_for_target(&proc_name, &live_title, action);
                     send_key_combo(&keys);
+                    if prev_external_hwnd != 0 && prev_external_hwnd != hwnd {
+                        std::thread::sleep(Duration::from_millis(35));
+                        restore_foreground_hwnd(prev_external_hwnd);
+                    }
                 }
             }
         } else {
@@ -1424,8 +1744,8 @@ mod platform {
         }
 
         // Optimistic state & immediate cache update so UI stays responsive
-        if action == "next" || action == "prev" {
-            std::thread::sleep(Duration::from_millis(350));
+        if (action == "next" || action == "prev") && captured_updated_title.is_none() {
+            std::thread::sleep(Duration::from_millis(300));
         }
         if let Ok(mut guard) = remembered_media_lock().lock() {
             if let Some(ref mut rem) = *guard {
@@ -1445,7 +1765,14 @@ mod platform {
                     rem.optimistic_playing = Some(true);
                     rem.grace_until =
                         Some(std::time::Instant::now() + Duration::from_millis(2200));
-                    if is_window_valid(rem.hwnd) {
+                    if let Some(updated) = captured_updated_title {
+                        apply_paused_window_title(
+                            &mut rem.media,
+                            &rem.proc_name,
+                            &mut rem.raw_window_title,
+                            &updated,
+                        );
+                    } else if is_window_valid(rem.hwnd) {
                         let new_title = get_hwnd_title(rem.hwnd);
                         apply_paused_window_title(
                             &mut rem.media,
@@ -1788,5 +2115,36 @@ mod tests {
             "Instant Crush - YouTube - Brave",
         );
         assert_eq!(yt_media.title, "Instant Crush");
+    }
+
+    #[test]
+    fn strips_tab_audio_suffixes_and_matches_background_media_tabs() {
+        assert_eq!(
+            strip_tab_audio_suffix("UWAIE - KAPO - YouTube - Audio playing"),
+            "UWAIE - KAPO - YouTube"
+        );
+        assert_eq!(
+            clean_browser_media_title("Daft Punk - Instant Crush - YouTube - Reproduciendo audio - Brave"),
+            ("Daft Punk - Instant Crush".to_string(), Some("YouTube"))
+        );
+        assert_eq!(
+            strip_tab_audio_suffix("🔊 Lo-fi Beats - YouTube Music - Audio muted"),
+            "Lo-fi Beats - YouTube Music"
+        );
+
+        let tabs = vec![
+            "GitHub - Pull Requests".to_string(),
+            "UWAIE - KAPO - YouTube - Audio playing".to_string(),
+            "Documentation - Rust".to_string(),
+        ];
+        assert_eq!(
+            find_matching_background_tab_index(&tabs, Some("UWAIE - KAPO")),
+            Some(1)
+        );
+        assert_eq!(find_matching_background_tab_index(&tabs, None), Some(1));
+        assert_eq!(
+            find_matching_background_tab_index(&["GitHub".to_string(), "Docs".to_string()], None),
+            None
+        );
     }
 }

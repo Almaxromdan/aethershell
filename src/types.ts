@@ -32,6 +32,7 @@ export interface BarItemsConfig {
   runningApps: boolean;
   battery: boolean;
   volume: boolean;
+  weather: boolean;
   clock: boolean;
 }
 
@@ -45,6 +46,7 @@ export interface AppSettings {
   dockEnabled: boolean;
   unifiedBar: boolean;
   autoHideUnifiedBar: boolean;
+  doNotDisturb: boolean;
   accentColor: AccentColorId | string;
   fontFamily: FontFamilyId;
   borderStyle: BorderStyleId;
@@ -52,6 +54,8 @@ export interface AppSettings {
   clock24h: boolean;
   animSpeed: AnimSpeedId;
   barItems: BarItemsConfig;
+  customPinnedApps: PinnedTaskbarApp[];
+  unpinnedAppPaths: string[];
   tabOrder: IslandTab[];
   hiddenTabs: IslandTab[];
 }
@@ -249,6 +253,14 @@ export interface DockWindowItem {
   is_foreground: boolean;
   is_minimized: boolean;
   icon_data_url?: string | null;
+  exe_path?: string;
+}
+
+export interface PickedColor {
+  hex: string;
+  rgb: string;
+  x: number;
+  y: number;
 }
 
 export interface PinnedTaskbarApp {

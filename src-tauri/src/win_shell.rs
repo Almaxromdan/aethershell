@@ -28,9 +28,19 @@ pub struct DockWindowItem {
     pub hwnd: isize,
     pub title: String,
     pub process_name: String,
+    #[serde(default)]
+    pub exe_path: String,
     pub is_foreground: bool,
     pub is_minimized: bool,
     pub icon_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickedColor {
+    pub hex: String,
+    pub rgb: String,
+    pub x: i32,
+    pub y: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,9 +110,9 @@ mod platform {
     use std::path::PathBuf;
     use windows_sys::Win32::Foundation::{CloseHandle, BOOL, FALSE, HWND, LPARAM, POINT, RECT, TRUE};
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetMonitorInfoW, GetObjectW,
-        MonitorFromWindow, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-        MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW,
+        GetObjectW, GetPixel, MonitorFromWindow, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows_sys::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::{
@@ -116,9 +126,10 @@ mod platform {
         DestroyIcon, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos,
         GetForegroundWindow, GetIconInfo, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
         GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-        SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, GWL_STYLE,
-        HWND_BROADCAST, HWND_TOPMOST, ICONINFO, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_SETTINGCHANGE, WS_CAPTION,
+        PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow,
+        GWL_STYLE, HWND_BROADCAST, HWND_TOPMOST, ICONINFO, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CLOSE,
+        WM_SETTINGCHANGE, WS_CAPTION,
     };
     use winreg::enums::*;
     use winreg::RegKey;
@@ -777,6 +788,7 @@ mod platform {
                 hwnd: hwnd as isize,
                 title,
                 process_name: proc_name,
+                exe_path: full_path,
                 is_foreground: hwnd == ctx.fg,
                 is_minimized: IsIconic(hwnd) != 0,
                 icon_data_url,
@@ -814,6 +826,143 @@ mod platform {
         Ok(())
     }
 
+    pub fn close_dock_window(hwnd_raw: isize) -> Result<(), String> {
+        if hwnd_raw == 0 {
+            return Err("Ventana inválida".into());
+        }
+        unsafe {
+            if PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0) == 0 {
+                return Err("No se pudo cerrar la ventana".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_dock_window_minimized(hwnd_raw: isize, minimize: bool) -> Result<(), String> {
+        if hwnd_raw == 0 {
+            return Err("Ventana inválida".into());
+        }
+        unsafe {
+            let hwnd = hwnd_raw as HWND;
+            if minimize {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            } else {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+        Ok(())
+    }
+
+    fn brightness_cache() -> &'static std::sync::Mutex<(std::time::Instant, Option<u8>)> {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+        static CACHE: OnceLock<Mutex<(Instant, Option<u8>)>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), None)))
+    }
+
+    pub fn get_screen_brightness() -> Option<u8> {
+        use std::process::Command;
+        use std::time::Duration;
+
+        if let Ok(guard) = brightness_cache().lock() {
+            if guard.0.elapsed() < Duration::from_secs(15) {
+                return guard.1;
+            }
+        }
+
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentBrightness",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok();
+
+        let val = out.and_then(|o| {
+            if !o.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&o.stdout).trim().parse::<u8>().ok()
+        });
+
+        if let Ok(mut guard) = brightness_cache().lock() {
+            *guard = (std::time::Instant::now(), val);
+        }
+        val
+    }
+
+    pub fn set_screen_brightness(level: u8) -> Result<(), String> {
+        use std::process::Command;
+        let clamped = level.min(100);
+        if let Ok(mut guard) = brightness_cache().lock() {
+            *guard = (std::time::Instant::now(), Some(clamped));
+        }
+        let ps = format!(
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1; if ($null -eq $m) {{ exit 2 }}; Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={clamped}}} | Out-Null"
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("No se pudo ajustar brillo: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err("Monitor externo sin control WMI de brillo".into())
+        }
+    }
+
+    pub fn pick_cursor_color(delay_ms: Option<u64>) -> Result<PickedColor, String> {
+        if let Some(ms) = delay_ms {
+            if ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ms.min(5000)));
+            }
+        }
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) == 0 {
+                return Err("No se pudo leer la posición del cursor".into());
+            }
+            let hdc = GetDC(std::ptr::null_mut());
+            if hdc.is_null() {
+                return Err("No se pudo capturar la pantalla".into());
+            }
+            let color = GetPixel(hdc, pt.x, pt.y);
+            ReleaseDC(std::ptr::null_mut(), hdc);
+            if color == u32::MAX {
+                return Err("No se pudo muestrear el píxel".into());
+            }
+            let r = (color & 0xFF) as u8;
+            let g = ((color >> 8) & 0xFF) as u8;
+            let b = ((color >> 16) & 0xFF) as u8;
+            let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
+            let rgb = format!("rgb({r}, {g}, {b})");
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(hex.clone());
+            }
+            Ok(PickedColor {
+                hex,
+                rgb,
+                x: pt.x,
+                y: pt.y,
+            })
+        }
+    }
+
+    pub fn launch_screen_snip() -> Result<(), String> {
+        use std::process::Command;
+        Command::new("cmd.exe")
+            .args(["/c", "start", "", "ms-screenclip:"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("No se pudo abrir Recorte: {e}"))?;
+        Ok(())
+    }
+
     pub fn launch_system_target(target: &str) -> Result<String, String> {
         use std::process::Command;
         let normalized = target.trim().to_lowercase();
@@ -830,6 +979,7 @@ mod platform {
             _ => {
                 if target.starts_with("http://")
                     || target.starts_with("https://")
+                    || target.starts_with("ms-settings:")
                     || std::path::Path::new(target).exists()
                     || target.to_lowercase().ends_with(".exe")
                     || target.to_lowercase().ends_with(".lnk")
@@ -865,6 +1015,29 @@ mod platform {
     }
     pub fn trim_process_working_set() {}
     pub fn focus_or_toggle_window(_hwnd_raw: isize) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn close_dock_window(_hwnd_raw: isize) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn set_dock_window_minimized(_hwnd_raw: isize, _minimize: bool) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn get_screen_brightness() -> Option<u8> {
+        None
+    }
+    pub fn set_screen_brightness(_level: u8) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn pick_cursor_color(_delay_ms: Option<u64>) -> Result<PickedColor, String> {
+        Ok(PickedColor {
+            hex: "#000000".into(),
+            rgb: "rgb(0, 0, 0)".into(),
+            x: 0,
+            y: 0,
+        })
+    }
+    pub fn launch_screen_snip() -> Result<(), String> {
         Ok(())
     }
     pub fn set_windows_taskbar_light_theme(_light: bool) -> Result<(), String> {
@@ -907,11 +1080,13 @@ mod platform {
 }
 
 pub use platform::{
-    capture_windows, cursor_position, detect_fullscreen_or_game, find_process_and_title_by_pid,
-    focus_or_toggle_window, hide_taskbar, is_fast_boot_enabled, is_taskbar_hidden,
-    launch_system_target, list_dock_windows, list_pinned_taskbar_apps, restore_taskbar,
-    restore_taskbar_if_hidden, restore_windows, set_fast_boot, set_topmost_rect_no_activate,
-    set_windows_taskbar_light_theme, trim_process_working_set,
+    capture_windows, close_dock_window, cursor_position, detect_fullscreen_or_game,
+    find_process_and_title_by_pid, focus_or_toggle_window, get_screen_brightness, hide_taskbar,
+    is_fast_boot_enabled, is_taskbar_hidden, launch_screen_snip, launch_system_target,
+    list_dock_windows, list_pinned_taskbar_apps, pick_cursor_color, restore_taskbar,
+    restore_taskbar_if_hidden, restore_windows, set_dock_window_minimized, set_fast_boot,
+    set_screen_brightness, set_topmost_rect_no_activate, set_windows_taskbar_light_theme,
+    trim_process_working_set,
 };
 
 /// Parses MS-SHLLINK (.lnk) binary data to extract `LocalBasePath` / `LocalBasePathUnicode`.

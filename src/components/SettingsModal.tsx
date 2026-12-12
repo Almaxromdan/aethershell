@@ -53,7 +53,8 @@ const BAR_ITEM_LABELS: Array<{ key: keyof BarItemsConfig; label: string; hint: s
   { key: "quickApps", label: "Apps rápidas y ancladas", hint: "Inicio, accesos rápidos y apps fijadas de Windows 11" },
   { key: "runningApps", label: "Ventanas abiertas", hint: "Iconos de programas activos en ejecución" },
   { key: "battery", label: "Batería", hint: "Indicador de carga y porcentaje" },
-  { key: "volume", label: "Volumen", hint: "Botón rápido para silenciar o activar audio" },
+  { key: "volume", label: "Volumen", hint: "Botón rápido para silenciar o activar audio (soporta rueda)" },
+  { key: "weather", label: "Clima local", hint: "Temperatura y condición actual sin permisos de ubicación" },
   { key: "clock", label: "Reloj y fecha", hint: "Hora y fecha del sistema en la derecha" },
 ];
 
@@ -319,6 +320,23 @@ const SettingsModal: React.FC<SettingsModalProps> = ({
                     checked={settings.autoHideUnifiedBar}
                     onChange={(e) =>
                       onUpdateSettings({ ...settings, autoHideUnifiedBar: e.target.checked })
+                    }
+                  />
+                </div>
+                <div className="list-card" style={{ marginTop: 8 }}>
+                  <div>
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>
+                      Modo No Molestar
+                    </div>
+                    <div className="muted">
+                      Silencia notificaciones emergentes de recordatorios y portapapeles
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.doNotDisturb}
+                    onChange={(e) =>
+                      onUpdateSettings({ ...settings, doNotDisturb: e.target.checked })
                     }
                   />
                 </div>

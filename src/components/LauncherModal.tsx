@@ -4,6 +4,8 @@ import {
   Calculator,
   Command,
   Palette,
+  Pipette,
+  Scissors,
   Search,
   Terminal,
   X,
@@ -19,6 +21,22 @@ interface LauncherModalProps {
   onRequestRestoreWin11: () => void;
 }
 
+const LOCAL_TOOLS: LauncherResult[] = [
+  {
+    id: "tool-eyedropper",
+    kind: "action",
+    title: "Selector de color (Gotero)",
+    subtitle: "Captura el color bajo el cursor en 2 segundos y lo copia en #HEX",
+    payload: "action:eyedropper",
+  },
+  {
+    id: "tool-snip",
+    kind: "action",
+    title: "Recorte de pantalla",
+    subtitle: "Abre la herramienta de recorte de Windows (Win + Shift + S)",
+    payload: "action:snip",
+  },
+];
 const HINTS = [
   "= sqrt(144)*5",
   "#d4d4d8",
@@ -56,8 +74,19 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
       if (!isTauriEnv()) return;
       try {
         const list = await api.searchLauncher(query);
+        const q = query.trim().toLowerCase();
+        const extra = LOCAL_TOOLS.filter(
+          (t) =>
+            !q ||
+            t.title.toLowerCase().includes(q) ||
+            t.subtitle.toLowerCase().includes(q) ||
+            q.includes("color") ||
+            q.includes("gotero") ||
+            q.includes("recorte") ||
+            q.includes("snip")
+        );
         if (!cancelled) {
-          setResults(list);
+          setResults(q ? [...extra, ...list] : [...list, ...extra]);
           setActiveIndex(0);
         }
       } catch {
@@ -154,6 +183,27 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
       return;
     }
 
+    if (item.payload === "action:eyedropper") {
+      if (isTauriEnv()) {
+        setCmdOutput("Apunta al color deseado en pantalla (2 segundos)...");
+        try {
+          const picked = await api.pickCursorColor(2000);
+          setCmdOutput(`Color copiado al portapapeles: ${picked.hex} (${picked.rgb})`);
+        } catch (err) {
+          setCmdOutput(String(err));
+        }
+      }
+      return;
+    }
+
+    if (item.payload === "action:snip") {
+      if (isTauriEnv()) {
+        await api.launchScreenSnip().catch(() => {});
+      }
+      onClose();
+      return;
+    }
+
     if (item.payload.startsWith("cmd:")) {
       const cmd = item.payload.replace("cmd:", "");
       if (isTauriEnv()) {
@@ -195,6 +245,8 @@ const LauncherModal: React.FC<LauncherModalProps> = ({
       case "command":
         return <Terminal size={17} />;
       default:
+        if (item.id === "tool-eyedropper") return <Pipette size={17} />;
+        if (item.id === "tool-snip") return <Scissors size={17} />;
         return item.id.includes("color") ? (
           <Palette size={17} />
         ) : (

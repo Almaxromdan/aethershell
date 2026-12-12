@@ -6,6 +6,7 @@ import {
   Battery,
   BatteryCharging,
   Bell,
+  BellOff,
   Bluetooth,
   Calendar,
   Check,
@@ -14,6 +15,10 @@ import {
   ChevronRight,
   ChevronUp,
   Clipboard,
+  Cloud,
+  CloudLightning,
+  CloudRain,
+  CloudSnow,
   Command,
   Cpu,
   Eye,
@@ -22,23 +27,30 @@ import {
   FolderKanban,
   Globe,
   Grid,
+  Lock,
   MemoryStick,
   Music,
   Pause,
   Pin,
+  PinOff,
+  Pipette,
   Play,
   Plus,
   Power,
   RotateCcw,
+  Scissors,
   Settings,
   SkipBack,
   SkipForward,
   Sliders,
+  SlidersHorizontal,
+  Sun,
   Terminal,
   Trash2,
   Upload,
   Volume2,
   VolumeX,
+  Wifi,
   X,
   Zap,
 } from "lucide-react";
@@ -48,11 +60,14 @@ import {
   getWindowRole,
   isTauriEnv,
   matchPinnedWindow,
+  mergePinnedApps,
   pickFiles,
   resolvePersonalizationVars,
   safeListen,
 } from "./lib/tauri";
-import { lookupOnlineAlbumArt } from "./lib/mediaArt";
+import { extractDominantGlowColor, lookupOnlineAlbumArt } from "./lib/mediaArt";
+import { fetchTrackLyrics, getActiveLyricIndex, type LyricsResult } from "./lib/lyrics";
+import { fetchLocalWeather, type WeatherSnapshot } from "./lib/weather";
 import { AppLogoBadge, getBrandGlowColor } from "./components/AppLogoBadge";
 import { FloatingDock } from "./components/FloatingDock";
 import type {
@@ -63,6 +78,7 @@ import type {
   IslandLiveState,
   IslandTab,
   ModuleId,
+  PickedColor,
   PinnedTaskbarApp,
   ProfileId,
   ProfileMeta,
@@ -93,6 +109,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   dockEnabled: true,
   unifiedBar: true,
   autoHideUnifiedBar: true,
+  doNotDisturb: false,
   accentColor: "silver",
   fontFamily: "system",
   borderStyle: "pill",
@@ -104,8 +121,11 @@ const DEFAULT_SETTINGS: AppSettings = {
     runningApps: true,
     battery: true,
     volume: true,
+    weather: true,
     clock: true,
   },
+  customPinnedApps: [],
+  unpinnedAppPaths: [],
   tabOrder: ["media", "dropzone", "system", "calendar", "apps"],
   hiddenTabs: [],
 };
@@ -124,6 +144,8 @@ function loadSettings(): AppSettings {
         ...DEFAULT_SETTINGS.barItems,
         ...(parsed.barItems ?? {}),
       },
+      customPinnedApps: Array.isArray(parsed.customPinnedApps) ? parsed.customPinnedApps : [],
+      unpinnedAppPaths: Array.isArray(parsed.unpinnedAppPaths) ? parsed.unpinnedAppPaths : [],
       tabOrder:
         parsed.tabOrder && parsed.tabOrder.length === DEFAULT_SETTINGS.tabOrder.length
           ? parsed.tabOrder
@@ -244,7 +266,36 @@ export function App() {
   const [dockWindows, setDockWindows] = useState<DockWindowItem[]>([]);
   const [pinnedApps, setPinnedApps] = useState<PinnedTaskbarApp[]>([]);
   const [islandIdle, setIslandIdle] = useState(false);
+  const [dominantGlow, setDominantGlow] = useState<string | null>(null);
+  const [lyrics, setLyrics] = useState<LyricsResult | null>(null);
+  const [localPlaySec, setLocalPlaySec] = useState(0);
+  const [weather, setWeather] = useState<WeatherSnapshot | null>(null);
+  const [brightness, setBrightness] = useState<number | null>(null);
+  const [lastPickedColor, setLastPickedColor] = useState<PickedColor | null>(null);
+  const [drawerOverlay, setDrawerOverlay] = useState<"none" | "control" | "context">("none");
+  const [hoverPreview, setHoverPreview] = useState<{ title: string; process: string; hwnd?: number } | null>(null);
+  const [contextTarget, setContextTarget] = useState<{
+    kind: "pinned" | "running";
+    app?: PinnedTaskbarApp;
+    win?: DockWindowItem;
+  } | null>(null);
   const iconCacheRef = useRef<Map<string, string>>(new Map());
+  const hoverClearTimerRef = useRef<number | null>(null);
+
+  const showHoverPreview = useCallback((info: { title: string; process: string; hwnd?: number }) => {
+    if (hoverClearTimerRef.current) {
+      window.clearTimeout(hoverClearTimerRef.current);
+      hoverClearTimerRef.current = null;
+    }
+    setHoverPreview(info);
+  }, []);
+
+  const scheduleClearHoverPreview = useCallback(() => {
+    if (hoverClearTimerRef.current) window.clearTimeout(hoverClearTimerRef.current);
+    hoverClearTimerRef.current = window.setTimeout(() => {
+      setHoverPreview(null);
+    }, 1100);
+  }, []);
 
   // Media extras
   const [seekDraft, setSeekDraft] = useState<number | null>(null);
@@ -641,6 +692,34 @@ export function App() {
     }
   }, [now, timerEnd, windowRole, pushToast]);
 
+  const dndRef = useRef(settings.doNotDisturb);
+  dndRef.current = settings.doNotDisturb;
+
+  const effectivePinnedApps = useMemo(
+    () => mergePinnedApps(pinnedApps, settings.customPinnedApps, settings.unpinnedAppPaths),
+    [pinnedApps, settings.customPinnedApps, settings.unpinnedAppPaths]
+  );
+
+  const openOverlay = useCallback(
+    (kind: "control" | "context") => {
+      setDrawerOverlay(kind);
+      setExpanded(false);
+      setIsCollapsing(false);
+      if (isTauriEnv() && unifiedMode) {
+        api.setIslandGeometry("unified-expanded", settings.edge).catch(() => {});
+      }
+    },
+    [settings.edge, unifiedMode]
+  );
+
+  const closeOverlay = useCallback(() => {
+    setDrawerOverlay("none");
+    setContextTarget(null);
+    if (isTauriEnv() && unifiedMode && !expandedRef.current) {
+      api.setIslandGeometry("unified-compact", settings.edge).catch(() => {});
+    }
+  }, [settings.edge, unifiedMode]);
+
   // Reminder notifications (check each minute)
   useEffect(() => {
     if (windowRole !== "main") return;
@@ -652,22 +731,33 @@ export function App() {
     if (due.length > 0) {
       const ids = new Set(due.map((d) => d.id));
       persistReminders(remindersRef.current.map((r) => (ids.has(r.id) ? { ...r, notified: true } : r)));
-      pushToast(`🔔 ${due[0].title}${due.length > 1 ? ` (+${due.length - 1})` : ""}`, 9000);
+      if (!dndRef.current) {
+        pushToast(`🔔 ${due[0].title}${due.length > 1 ? ` (+${due.length - 1})` : ""}`, 9000);
+      }
     }
   }, [now.getMinutes(), now.getHours(), now.getDate(), windowRole, persistReminders, pushToast]);
 
-  // Initial data (main window)
+  // Initial data (main window) + Weather (20m refresh)
   useEffect(() => {
     if (!isTauriEnv() || windowRole !== "main") return;
     api.getShellStatus().then(setShellStatus).catch(() => {});
     api.getClipboardHistory().then(setClipboard).catch(() => {});
     api.getIslandLive().then(applyLive).catch(() => {});
+    api.getSystemVolume().then(setVolume).catch(() => {});
     api
       .listPinnedTaskbarApps()
       .then((apps) => {
         if (Array.isArray(apps)) setPinnedApps(apps);
       })
       .catch(() => {});
+    const loadWeather = () => {
+      fetchLocalWeather().then((w) => {
+        if (w) setWeather(w);
+      }).catch(() => {});
+    };
+    loadWeather();
+    const wTimer = window.setInterval(loadWeather, 20 * 60_000);
+    return () => window.clearInterval(wTimer);
   }, [windowRole, applyLive]);
 
   // Album art / video thumbnail follows the current track:
@@ -711,6 +801,61 @@ export function App() {
     };
   }, [mediaKey, windowRole]);
 
+  // Dominant album color extraction when thumbnail changes
+  useEffect(() => {
+    if (!thumb) {
+      setDominantGlow(null);
+      return;
+    }
+    let cancelled = false;
+    extractDominantGlowColor(thumb)
+      .then((c) => {
+        if (!cancelled) setDominantGlow(c);
+      })
+      .catch(() => {
+        if (!cancelled) setDominantGlow(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [thumb]);
+
+  // Live synced lyrics lookup when track changes
+  useEffect(() => {
+    setLocalPlaySec(0);
+    if (!liveState.media.has_session || !liveState.media.title) {
+      setLyrics(null);
+      return;
+    }
+    let cancelled = false;
+    fetchTrackLyrics(liveState.media.title, liveState.media.artist)
+      .then((res) => {
+        if (!cancelled) setLyrics(res);
+      })
+      .catch(() => {
+        if (!cancelled) setLyrics(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaKey]);
+
+  // Advance local elapsed playback timer for synced lyrics when SMTC position is 0
+  useEffect(() => {
+    if (!liveState.media.has_session || !liveState.media.is_playing) return;
+    const id = window.setInterval(() => {
+      setLocalPlaySec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [liveState.media.has_session, liveState.media.is_playing]);
+
+  // Fetch brightness & volume when Control Center opens
+  useEffect(() => {
+    if (!isTauriEnv() || drawerOverlay !== "control") return;
+    api.getSystemVolume().then(setVolume).catch(() => {});
+    api.getScreenBrightness().then(setBrightness).catch(() => setBrightness(null));
+  }, [drawerOverlay]);
+
   // Native drag & drop onto the island
   useEffect(() => {
     if (!isTauriEnv() || windowRole !== "main") return;
@@ -746,7 +891,7 @@ export function App() {
     });
     safeListen<ClipboardEntry>("aether://clipboard-updated", (entry) => {
       api.getClipboardHistory().then(setClipboard).catch(() => {});
-      if (windowRole === "main" && entry?.preview) {
+      if (windowRole === "main" && entry?.preview && !dndRef.current) {
         pushToast(`📋 ${entry.preview.replace(/\s+/g, " ").slice(0, 34)}`, 2400);
       }
     }).then((fn) => {
@@ -1227,11 +1372,42 @@ export function App() {
   }).format(now);
 
   const ambientGlowStyle = media.has_session
-    ? ({ "--island-glow": getBrandGlowColor(media.app_brand) } as CSSProperties)
+    ? ({ "--island-glow": dominantGlow || getBrandGlowColor(media.app_brand) } as CSSProperties)
     : undefined;
   const ambientGlowClass = media.has_session
     ? `has-ambient-glow ${media.is_playing ? "is-playing" : ""}`
     : "";
+
+  const lyricPosSec = media.position_sec > 0 ? estPos : localPlaySec;
+  const activeLyricIdx =
+    lyrics && lyrics.lines.length > 0 ? getActiveLyricIndex(lyrics.lines, lyricPosSec) : -1;
+  const activeLyricLine =
+    lyrics && lyrics.lines.length > 0
+      ? lyrics.lines[activeLyricIdx >= 0 ? activeLyricIdx : 0]?.text ?? ""
+      : "";
+
+  const renderWeatherIcon = (kind: WeatherSnapshot["kind"], size = 13) => {
+    switch (kind) {
+      case "sun":
+        return <Sun size={size} />;
+      case "rain":
+        return <CloudRain size={size} />;
+      case "storm":
+        return <CloudLightning size={size} />;
+      case "snow":
+        return <CloudSnow size={size} />;
+      default:
+        return <Cloud size={size} />;
+    }
+  };
+
+  const handleVolumeWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.05 : -0.05;
+    const next = Math.max(0, Math.min(1, Math.round((volume + delta) * 100) / 100));
+    handleVolume(next);
+    pushToast(`🔊 Volumen: ${Math.round(next * 100)}%`, 1400);
+  };
 
   const expandedIslandContent = (
     <>
@@ -1320,6 +1496,11 @@ export function App() {
                           </span>
                           {media.is_playing ? "Reproduciendo en" : "En pausa en"} {media.source_label}
                         </span>
+                      )}
+                      {media.has_session && activeLyricLine && (
+                        <div className="island-lyric-line" title={activeLyricLine}>
+                          ♪ {activeLyricLine}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -1602,6 +1783,11 @@ export function App() {
                       <span style={{ fontSize: 12, fontWeight: 700, display: "flex", alignItems: "center", gap: 5 }}>
                         <Bell size={12} /> {selectedDate.split("-").reverse().join("/")}
                       </span>
+                      {weather && (
+                        <span className="pill" style={{ padding: "2px 7px", fontSize: 10.5 }} title={`${weather.city}: ${weather.label}`}>
+                          {renderWeatherIcon(weather.kind, 11)} {weather.tempC}°
+                        </span>
+                      )}
                       <span className="pill" style={{ padding: "2px 8px", fontSize: 10.5 }} title="Regla 20-20-20">
                         <Eye size={11} /> {pad2(ergoMins)}:{pad2(ergoSecs)}
                         <button
@@ -1718,6 +1904,218 @@ export function App() {
     </>
   );
 
+  const controlCenterContent = (
+    <div className="overlay-drawer-body">
+      <div className="island-nav">
+        <span style={{ fontSize: 13, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
+          <SlidersHorizontal size={14} /> Centro de Control
+        </span>
+        <button className="island-tab-btn" style={{ padding: "4px 6px" }} onClick={closeOverlay} title="Cerrar">
+          <X size={13} />
+        </button>
+      </div>
+      <div className="cc-sliders">
+        <div className="cc-slider-row">
+          <button className="island-tab-btn" style={{ padding: "3px 5px" }} onClick={handleToggleMute} title="Silenciar">
+            {isMuted || volume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
+          </button>
+          <input
+            className="seek-slider"
+            type="range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={isMuted ? 0 : volume}
+            style={{ "--pct": `${(isMuted ? 0 : volume) * 100}%` } as CSSProperties}
+            onChange={(e) => handleVolume(Number(e.target.value))}
+          />
+          <span className="mono muted" style={{ width: 34, textAlign: "right", fontSize: 11 }}>
+            {Math.round((isMuted ? 0 : volume) * 100)}%
+          </span>
+        </div>
+        <div className="cc-slider-row">
+          <Sun size={14} style={{ margin: "0 5px", opacity: 0.8 }} />
+          {brightness !== null ? (
+            <>
+              <input
+                className="seek-slider"
+                type="range"
+                min={5}
+                max={100}
+                step={5}
+                value={brightness}
+                style={{ "--pct": `${brightness}%` } as CSSProperties}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setBrightness(val);
+                  if (isTauriEnv()) api.setScreenBrightness(val).catch(() => {});
+                }}
+              />
+              <span className="mono muted" style={{ width: 34, textAlign: "right", fontSize: 11 }}>
+                {brightness}%
+              </span>
+            </>
+          ) : (
+            <span className="muted" style={{ fontSize: 11 }}>Brillo externo (monitor DDC/CI)</span>
+          )}
+        </div>
+      </div>
+      <div className="cc-tiles-grid">
+        <button className="island-app-tile" onClick={() => api.launchAppTarget("ms-settings:network-wifi").catch(() => {})}>
+          <Wifi size={15} />
+          <span>Wi-Fi</span>
+        </button>
+        <button className="island-app-tile" onClick={() => api.launchAppTarget("ms-settings:bluetooth").catch(() => {})}>
+          <Bluetooth size={15} />
+          <span>Bluetooth</span>
+        </button>
+        <button
+          className={`island-app-tile ${settings.doNotDisturb ? "is-active-tile" : ""}`}
+          onClick={() => updateSettings({ ...settings, doNotDisturb: !settings.doNotDisturb })}
+        >
+          {settings.doNotDisturb ? <BellOff size={15} /> : <Bell size={15} />}
+          <span>{settings.doNotDisturb ? "No Molestar" : "Alertas On"}</span>
+        </button>
+        <button
+          className="island-app-tile"
+          onClick={() => {
+            closeOverlay();
+            if (isTauriEnv()) api.launchScreenSnip().catch(() => {});
+          }}
+        >
+          <Scissors size={15} />
+          <span>Recorte</span>
+        </button>
+        <button
+          className="island-app-tile"
+          onClick={async () => {
+            if (!isTauriEnv()) return;
+            pushToast("🎯 Apunta al color (2s)...", 2000);
+            try {
+              const picked = await api.pickCursorColor(2000);
+              setLastPickedColor(picked);
+              pushToast(`🎨 Copiado: ${picked.hex}`, 3200);
+            } catch {
+              pushToast("Error al capturar color", 2200);
+            }
+          }}
+        >
+          {lastPickedColor ? (
+            <span className="swatch" style={{ width: 15, height: 15, background: lastPickedColor.hex, borderRadius: "50%" }} />
+          ) : (
+            <Pipette size={15} />
+          )}
+          <span>{lastPickedColor ? lastPickedColor.hex : "Gotero"}</span>
+        </button>
+        <button className="island-app-tile" onClick={() => api.launchAppTarget("lock").catch(() => {})}>
+          <Lock size={15} />
+          <span>Bloquear</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  const contextMenuContent = contextTarget && (
+    <div className="overlay-drawer-body">
+      <div className="island-nav">
+        <span style={{ fontSize: 13, fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+          {contextTarget.app?.name || contextTarget.win?.title || contextTarget.win?.process_name}
+        </span>
+        <button className="island-tab-btn" style={{ padding: "4px 6px" }} onClick={closeOverlay} title="Cerrar">
+          <X size={13} />
+        </button>
+      </div>
+      <div className="cc-tiles-grid" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+        {contextTarget.win && (
+          <>
+            <button
+              className="island-app-tile"
+              onClick={() => {
+                api.focusDockWindow(contextTarget.win!.hwnd).catch(() => {});
+                closeOverlay();
+              }}
+            >
+              <Play size={14} />
+              <span>Enfocar ventana</span>
+            </button>
+            <button
+              className="island-app-tile"
+              onClick={() => {
+                api.setDockWindowMinimized(contextTarget.win!.hwnd, !contextTarget.win!.is_minimized).catch(() => {});
+                closeOverlay();
+              }}
+            >
+              <ChevronDown size={14} />
+              <span>{contextTarget.win.is_minimized ? "Restaurar" : "Minimizar"}</span>
+            </button>
+            <button
+              className="island-app-tile"
+              onClick={() => {
+                api.closeDockWindow(contextTarget.win!.hwnd).catch(() => {});
+                closeOverlay();
+              }}
+            >
+              <X size={14} />
+              <span>Cerrar ventana</span>
+            </button>
+          </>
+        )}
+        {(contextTarget.app?.target_path || contextTarget.win?.exe_path) && (
+          <button
+            className="island-app-tile"
+            onClick={() => {
+              const target = contextTarget.app?.target_path || contextTarget.win?.exe_path || "";
+              if (target) api.launchAppTarget(target).catch(() => {});
+              closeOverlay();
+            }}
+          >
+            <Plus size={14} />
+            <span>Nueva instancia</span>
+          </button>
+        )}
+        {contextTarget.kind === "pinned" && contextTarget.app && (
+          <button
+            className="island-app-tile"
+            onClick={() => {
+              const target = contextTarget.app!.target_path;
+              updateSettings({
+                ...settings,
+                customPinnedApps: settings.customPinnedApps.filter((a) => a.target_path.toLowerCase() !== target.toLowerCase()),
+                unpinnedAppPaths: Array.from(new Set([...settings.unpinnedAppPaths, target])),
+              });
+              closeOverlay();
+            }}
+          >
+            <PinOff size={14} />
+            <span>Desanclar de la barra</span>
+          </button>
+        )}
+        {contextTarget.kind === "running" && contextTarget.win?.exe_path && (
+          <button
+            className="island-app-tile"
+            onClick={() => {
+              const w = contextTarget.win!;
+              const exePath = w.exe_path!;
+              const name = w.process_name.replace(/\.exe$/i, "") || w.title.slice(0, 18);
+              updateSettings({
+                ...settings,
+                unpinnedAppPaths: settings.unpinnedAppPaths.filter((p) => p.toLowerCase() !== exePath.toLowerCase()),
+                customPinnedApps: [
+                  ...settings.customPinnedApps.filter((a) => a.target_path.toLowerCase() !== exePath.toLowerCase()),
+                  { name, target_path: exePath, icon_data_url: w.icon_data_url },
+                ],
+              });
+              closeOverlay();
+            }}
+          >
+            <Pin size={14} />
+            <span>Anclar a la barra</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+
   if (unifiedMode) {
     return (
       <div
@@ -1726,6 +2124,10 @@ export function App() {
         onMouseLeave={() => {
           scheduleCollapseOnLeave();
           scheduleIslandIdle();
+          setHoverPreview(null);
+          if (drawerOverlay !== "none") {
+            window.setTimeout(() => closeOverlay(), 650);
+          }
         }}
         onPointerDown={() => {
           pointerDownRef.current = true;
@@ -1736,13 +2138,19 @@ export function App() {
           }
         }}
       >
-        {expanded && (
+        {(expanded || drawerOverlay !== "none") && (
           <div
             className={`island-pill is-expanded edge-bottom unified-drawer ${ambientGlowClass} ${isCollapsing ? "is-collapsing" : ""}`}
             style={ambientGlowStyle}
-            onMouseEnter={expandIslandSmoothly}
+            onMouseEnter={() => {
+              if (expanded) expandIslandSmoothly();
+            }}
           >
-            {expandedIslandContent}
+            {drawerOverlay === "control"
+              ? controlCenterContent
+              : drawerOverlay === "context"
+                ? contextMenuContent
+                : expandedIslandContent}
           </div>
         )}
 
@@ -1757,8 +2165,8 @@ export function App() {
               <Command size={16} />
             </button>
             {settings.barItems.quickApps && (
-              pinnedApps.length > 0 ? (
-                pinnedApps.map((app) => {
+              effectivePinnedApps.length > 0 ? (
+                effectivePinnedApps.map((app) => {
                   const matched = matchPinnedWindow(app, dockWindows);
                   return (
                     <button
@@ -1767,6 +2175,19 @@ export function App() {
                       onClick={() => {
                         if (matched) api.focusDockWindow(matched.hwnd).catch(() => {});
                         else api.launchAppTarget(app.target_path).catch(() => {});
+                      }}
+                      onMouseEnter={() =>
+                        showHoverPreview({
+                          title: matched?.title || app.name,
+                          process: matched?.process_name.replace(/\.exe$/i, "") || app.name,
+                          hwnd: matched?.hwnd,
+                        })
+                      }
+                      onMouseLeave={scheduleClearHoverPreview}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setContextTarget({ kind: "pinned", app, win: matched });
+                        openOverlay("context");
                       }}
                       title={app.name}
                     >
@@ -1819,6 +2240,19 @@ export function App() {
                           key={w.hwnd}
                           className={`dock-btn ${w.is_foreground ? "is-fg" : ""} ${w.is_minimized ? "is-min" : ""}`}
                           onClick={() => api.focusDockWindow(w.hwnd).catch(() => {})}
+                          onMouseEnter={() =>
+                            showHoverPreview({
+                              title: w.title || shortName,
+                              process: shortName,
+                              hwnd: w.hwnd,
+                            })
+                          }
+                          onMouseLeave={scheduleClearHoverPreview}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setContextTarget({ kind: "running", win: w });
+                            openOverlay("context");
+                          }}
                           title={`${w.title}${shortName ? ` · ${shortName}` : ""}`}
                         >
                           {w.icon_data_url ? (
@@ -1841,22 +2275,43 @@ export function App() {
           </div>
 
           {/* Center: Dynamic Island Pill integrated into the capsule */}
-          <button
-            type="button"
-            className={`unified-island-center ${ambientGlowClass} ${expanded ? "is-open" : ""} ${islandIdle && !expanded && !toast ? "is-island-idle" : ""}`}
+          <div
+            role="button"
+            tabIndex={0}
+            className={`unified-island-center ${ambientGlowClass} ${expanded ? "is-open" : ""} ${islandIdle && !expanded && !toast && !hoverPreview ? "is-island-idle" : ""}`}
             style={ambientGlowStyle}
             onMouseEnter={() => {
+              if (hoverClearTimerRef.current) {
+                window.clearTimeout(hoverClearTimerRef.current);
+                hoverClearTimerRef.current = null;
+              }
               wakeUnifiedIsland();
-              expandIslandSmoothly();
+              if (!hoverPreview) expandIslandSmoothly();
             }}
-            onMouseLeave={scheduleIslandIdle}
+            onMouseLeave={() => {
+              if (hoverPreview) scheduleClearHoverPreview();
+              scheduleIslandIdle();
+            }}
             onClick={() => {
               wakeUnifiedIsland();
+              if (drawerOverlay !== "none") closeOverlay();
               if (expanded) {
                 setPinnedOpen(false);
                 collapseIslandSmoothly(true);
               } else {
                 expandIslandSmoothly();
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                wakeUnifiedIsland();
+                if (expanded) {
+                  setPinnedOpen(false);
+                  collapseIslandSmoothly(true);
+                } else {
+                  expandIslandSmoothly();
+                }
               }
             }}
             title="Isla Dinámica (clic o pasar cursor para expandir)"
@@ -1876,6 +2331,26 @@ export function App() {
               )}
               {toast ? (
                 <span className="island-compact-title compact-toast">{toast}</span>
+              ) : hoverPreview ? (
+                <span className="island-compact-title hover-preview-pill">
+                  <span className="hover-preview-text">
+                    {hoverPreview.title} <span className="muted">· {hoverPreview.process}</span>
+                  </span>
+                  {hoverPreview.hwnd !== undefined && (
+                    <button
+                      type="button"
+                      className="inline-media-btn hover-close-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        api.closeDockWindow(hoverPreview.hwnd!).catch(() => {});
+                        setHoverPreview(null);
+                      }}
+                      title="Cerrar ventana"
+                    >
+                      <X size={10} />
+                    </button>
+                  )}
+                </span>
               ) : timerRemaining !== null ? (
                 <span className="island-compact-title mono">
                   ⏱ {Math.floor(timerRemaining / 60)}:{pad2(timerRemaining % 60)}
@@ -1898,6 +2373,43 @@ export function App() {
             </div>
 
             <div className="island-compact-right">
+              {media.has_session && (
+                <div className="unified-inline-media" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className="inline-media-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleMediaAction("prev");
+                    }}
+                    title="Anterior"
+                  >
+                    <SkipBack size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    className="inline-media-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleMediaAction("play_pause");
+                    }}
+                    title={media.is_playing ? "Pausar" : "Reproducir"}
+                  >
+                    {media.is_playing ? <Pause size={11} /> : <Play size={11} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="inline-media-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleMediaAction("next");
+                    }}
+                    title="Siguiente"
+                  >
+                    <SkipForward size={11} />
+                  </button>
+                </div>
+              )}
               {lowPowerActive && <Zap size={12} />}
               <span className="muted mono compact-cpu" style={{ fontSize: 11 }}>
                 {snapshot.cpu_percent.toFixed(0)}%
@@ -1920,11 +2432,20 @@ export function App() {
               </div>
               {expanded ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
             </div>
-          </button>
+          </div>
 
-          {/* Right: System Tray (Battery, Mute, Clock/Date, Settings) */}
+          {/* Right: System Tray (Weather, Battery, Mute+Wheel, Control Center, Clock/Date, Settings) */}
           <div className="unified-bar-right">
             <span className="dock-sep" />
+            {settings.barItems.weather && weather && (
+              <span
+                className="dock-tray-pill mono"
+                title={`${weather.city}: ${weather.label} (${weather.tempC}°C)`}
+              >
+                {renderWeatherIcon(weather.kind, 13)}
+                <span>{weather.tempC}°</span>
+              </span>
+            )}
             {settings.barItems.battery && liveState.power.has_battery && (
               <span
                 className="dock-tray-pill mono"
@@ -1938,11 +2459,19 @@ export function App() {
               <button
                 className="dock-btn"
                 onClick={handleToggleMute}
-                title={isMuted ? "Activar sonido" : "Silenciar"}
+                onWheel={handleVolumeWheel}
+                title={isMuted ? "Activar sonido (rueda para volumen)" : "Silenciar (rueda para volumen)"}
               >
                 {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
               </button>
             )}
+            <button
+              className={`dock-btn ${drawerOverlay === "control" ? "is-fg" : ""}`}
+              onClick={() => (drawerOverlay === "control" ? closeOverlay() : openOverlay("control"))}
+              title="Centro de Control (Brillo, Volumen, Wi-Fi, Gotero, Recorte)"
+            >
+              <SlidersHorizontal size={15} />
+            </button>
             {settings.barItems.clock && (
               <div className="dock-clock-group" title="Hora y fecha del sistema">
                 <span className="dock-clock mono">{timeFormatted}</span>

@@ -16,6 +16,7 @@ import type {
   IslandMode,
   LauncherResult,
   OrganizePlan,
+  PickedColor,
   PinnedTaskbarApp,
   RamPurgeReport,
   RenamePreviewItem,
@@ -78,6 +79,15 @@ export const api = {
   listDockWindows: () => safeInvoke<DockWindowItem[]>("list_dock_windows_cmd"),
   listPinnedTaskbarApps: () => safeInvoke<PinnedTaskbarApp[]>("list_pinned_taskbar_apps"),
   focusDockWindow: (hwnd: number) => safeInvoke<void>("focus_dock_window", { hwnd }),
+  closeDockWindow: (hwnd: number) => safeInvoke<void>("close_dock_window", { hwnd }),
+  setDockWindowMinimized: (hwnd: number, minimize: boolean) =>
+    safeInvoke<void>("set_dock_window_minimized", { hwnd, minimize }),
+  getScreenBrightness: () => safeInvoke<number | null>("get_screen_brightness"),
+  setScreenBrightness: (level: number) =>
+    safeInvoke<void>("set_screen_brightness", { level }),
+  pickCursorColor: (delayMs?: number) =>
+    safeInvoke<PickedColor>("pick_cursor_color", { delayMs }),
+  launchScreenSnip: () => safeInvoke<void>("launch_screen_snip"),
   setIslandGeometry: (mode: IslandMode, edge: IslandEdge) =>
     safeInvoke<void>("set_island_geometry", { mode, edge }),
   getSpotlightPayload: () =>
@@ -237,6 +247,24 @@ export function matchPinnedWindow(
     return procStem.length > 1 && appLower.includes(procStem);
   });
   return matches.find((w) => w.is_foreground) ?? matches[0];
+}
+
+/** Merge Windows-pinned apps with user-custom pinned apps, excluding unpinned paths. */
+export function mergePinnedApps(
+  winPinned: PinnedTaskbarApp[],
+  customPinned: PinnedTaskbarApp[],
+  unpinnedPaths: string[]
+): PinnedTaskbarApp[] {
+  const blocked = new Set(unpinnedPaths.map((p) => p.toLowerCase()));
+  const seen = new Set<string>();
+  const out: PinnedTaskbarApp[] = [];
+  for (const app of [...winPinned, ...customPinned]) {
+    const key = app.target_path.toLowerCase();
+    if (!key || blocked.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(app);
+  }
+  return out;
 }
 
 export function formatBytes(bytes: number): string {

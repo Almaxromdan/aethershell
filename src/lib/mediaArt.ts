@@ -173,3 +173,172 @@ export async function lookupOnlineAlbumArt(media: MediaNowPlaying): Promise<stri
     window.clearTimeout(timer);
   }
 }
+
+const MAX_GLOW_CACHE_ENTRIES = 150;
+const GLOW_LOAD_TIMEOUT_MS = 3000;
+const glowCache = new Map<string, string | null>();
+const glowInFlight = new Map<string, Promise<string | null>>();
+
+function setCachedGlow(url: string, value: string | null) {
+  if (glowCache.has(url)) {
+    glowCache.delete(url);
+  }
+  glowCache.set(url, value);
+  while (glowCache.size > MAX_GLOW_CACHE_ENTRIES) {
+    const oldest = glowCache.keys().next().value;
+    if (oldest === undefined) break;
+    glowCache.delete(oldest);
+  }
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  if (max === min) {
+    return [0, 0, l];
+  }
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) {
+    h = (gn - bn) / d + (gn < bn ? 6 : 0);
+  } else if (max === gn) {
+    h = (bn - rn) / d + 2;
+  } else {
+    h = (rn - gn) / d + 4;
+  }
+  return [h / 6, s, l];
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  if (s === 0) {
+    const v = Math.round(l * 255);
+    return [v, v, v];
+  }
+  const hue2rgb = (p: number, q: number, t: number): number => {
+    let tn = t;
+    if (tn < 0) tn += 1;
+    if (tn > 1) tn -= 1;
+    if (tn < 1 / 6) return p + (q - p) * 6 * tn;
+    if (tn < 1 / 2) return q;
+    if (tn < 2 / 3) return p + (q - p) * (2 / 3 - tn) * 6;
+    return p;
+  };
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [
+    Math.round(hue2rgb(p, q, h + 1 / 3) * 255),
+    Math.round(hue2rgb(p, q, h) * 255),
+    Math.round(hue2rgb(p, q, h - 1 / 3) * 255),
+  ];
+}
+
+/**
+ * Extracts a vibrant dominant glow color ("rgba(R, G, B, 0.55)") from an album
+ * cover URL using an offscreen 16x16 canvas with saturation weighting.
+ * Returns null on load error, CORS taint, or purely monochrome/extreme covers.
+ */
+export async function extractDominantGlowColor(imageUrl: string): Promise<string | null> {
+  const trimmed = imageUrl.trim();
+  if (!trimmed) return null;
+
+  if (glowCache.has(trimmed)) {
+    const cached = glowCache.get(trimmed) ?? null;
+    glowCache.delete(trimmed);
+    glowCache.set(trimmed, cached);
+    return cached;
+  }
+
+  const pending = glowInFlight.get(trimmed);
+  if (pending) return pending;
+
+  const task = new Promise<string | null>((resolve) => {
+    let settled = false;
+    const finish = (result: string | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      setCachedGlow(trimmed, result);
+      resolve(result);
+    };
+
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+
+    const timer = window.setTimeout(() => finish(null), GLOW_LOAD_TIMEOUT_MS);
+
+    img.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = 16;
+        canvas.height = 16;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true }) ?? canvas.getContext("2d");
+        if (!ctx) {
+          finish(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, 16, 16);
+        const { data } = ctx.getImageData(0, 0, 16, 16);
+
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let totalWeight = 0;
+
+        for (let i = 0; i < data.length; i += 4) {
+          const r = data[i];
+          const g = data[i + 1];
+          const b = data[i + 2];
+          const a = data[i + 3];
+          if (a < 128) continue;
+
+          const max = Math.max(r, g, b);
+          const min = Math.min(r, g, b);
+          const avg = (r + g + b) / 3;
+
+          // Ignore near-black (<25) and near-white (>235)
+          if (max < 25 || avg < 25 || min > 235 || avg > 235) continue;
+
+          const sat = max === 0 ? 0 : (max - min) / max;
+          const weight = 0.12 + sat * sat * 2.88;
+
+          sumR += r * weight;
+          sumG += g * weight;
+          sumB += b * weight;
+          totalWeight += weight;
+        }
+
+        if (totalWeight <= 0) {
+          finish(null);
+          return;
+        }
+
+        const avgR = sumR / totalWeight;
+        const avgG = sumG / totalWeight;
+        const avgB = sumB / totalWeight;
+
+        const [h, s, l] = rgbToHsl(avgR, avgG, avgB);
+        const boostedS = s > 0.04 ? Math.min(1, s * 1.25 + 0.08) : s;
+        const clampedL = Math.min(0.66, Math.max(0.44, l));
+        const [outR, outG, outB] = hslToRgb(h, boostedS, clampedL);
+
+        finish(`rgba(${outR}, ${outG}, ${outB}, 0.55)`);
+      } catch {
+        // SecurityError on CORS-tainted canvas or unsupported context
+        finish(null);
+      }
+    };
+
+    img.onerror = () => finish(null);
+    img.src = trimmed;
+  }).finally(() => {
+    glowInFlight.delete(trimmed);
+  });
+
+  glowInFlight.set(trimmed, task);
+  return task;
+}

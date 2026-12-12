@@ -15,6 +15,7 @@ import {
   cacheWindowIcons,
   isTauriEnv,
   matchPinnedWindow,
+  mergePinnedApps,
   resolvePersonalizationVars,
   safeListen,
 } from "../lib/tauri";
@@ -38,22 +39,42 @@ const DEFAULT_BAR_ITEMS: BarItemsConfig = {
   runningApps: true,
   battery: true,
   volume: true,
+  weather: true,
   clock: true,
 };
 
-function readDockSettings(): { dockActive: boolean; barItems: BarItemsConfig } {
+function readDockSettings(): {
+  dockActive: boolean;
+  barItems: BarItemsConfig;
+  customPinnedApps: PinnedTaskbarApp[];
+  unpinnedAppPaths: string[];
+} {
   try {
     const raw = localStorage.getItem("aethershell.settings.v1");
-    if (!raw) return { dockActive: false, barItems: DEFAULT_BAR_ITEMS };
+    if (!raw) {
+      return {
+        dockActive: false,
+        barItems: DEFAULT_BAR_ITEMS,
+        customPinnedApps: [],
+        unpinnedAppPaths: [],
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
     const dockEnabled = parsed.dockEnabled ?? true;
     const unifiedBar = parsed.unifiedBar ?? true;
     return {
       dockActive: dockEnabled && !unifiedBar,
       barItems: { ...DEFAULT_BAR_ITEMS, ...(parsed.barItems ?? {}) },
+      customPinnedApps: Array.isArray(parsed.customPinnedApps) ? parsed.customPinnedApps : [],
+      unpinnedAppPaths: Array.isArray(parsed.unpinnedAppPaths) ? parsed.unpinnedAppPaths : [],
     };
   } catch {
-    return { dockActive: false, barItems: DEFAULT_BAR_ITEMS };
+    return {
+      dockActive: false,
+      barItems: DEFAULT_BAR_ITEMS,
+      customPinnedApps: [],
+      unpinnedAppPaths: [],
+    };
   }
 }
 
@@ -69,11 +90,17 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   const [power, setPower] = useState<PowerBatteryInfo | null>(null);
   const [dockActive, setDockActive] = useState<boolean>(initialCfg.current.dockActive);
   const [barItems, setBarItems] = useState<BarItemsConfig>(initialCfg.current.barItems);
+  const [customPinned, setCustomPinned] = useState<PinnedTaskbarApp[]>(initialCfg.current.customPinnedApps);
+  const [unpinnedPaths, setUnpinnedPaths] = useState<string[]>(initialCfg.current.unpinnedAppPaths);
+  const volRef = useRef<number>(0.5);
   const iconCacheRef = useRef<Map<string, string>>(new Map());
   const lastWidthRef = useRef<number>(0);
 
+  const effectivePinnedApps = mergePinnedApps(pinnedApps, customPinned, unpinnedPaths);
+
   useEffect(() => {
     if (!isTauriEnv()) return;
+    api.getSystemVolume().then((v) => { volRef.current = v; }).catch(() => {});
     api
       .listPinnedTaskbarApps()
       .then((apps) => {
@@ -87,6 +114,8 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
     safeListen<AppSettings>("aether://settings-changed", (next) => {
       setDockActive(Boolean(next?.dockEnabled) && !Boolean(next?.unifiedBar));
       if (next?.barItems) setBarItems({ ...DEFAULT_BAR_ITEMS, ...next.barItems });
+      if (Array.isArray(next?.customPinnedApps)) setCustomPinned(next.customPinnedApps);
+      if (Array.isArray(next?.unpinnedAppPaths)) setUnpinnedPaths(next.unpinnedAppPaths);
       if (next) {
         const vars = resolvePersonalizationVars(
           next.accentColor ?? "silver",
@@ -164,8 +193,8 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <Command size={16} />
         </button>
         {barItems.quickApps && (
-          pinnedApps.length > 0 ? (
-            pinnedApps.map((app) => {
+          effectivePinnedApps.length > 0 ? (
+            effectivePinnedApps.map((app) => {
               const matched = matchPinnedWindow(app, windows);
               return (
                 <button
@@ -264,7 +293,14 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           <button
             className="dock-btn"
             onClick={onToggleMute}
-            title={isMuted ? "Activar sonido" : "Silenciar"}
+            onWheel={(e) => {
+              e.preventDefault();
+              const delta = e.deltaY < 0 ? 0.05 : -0.05;
+              const next = Math.max(0, Math.min(1, Math.round((volRef.current + delta) * 100) / 100));
+              volRef.current = next;
+              if (isTauriEnv()) api.setSystemVolume(next).catch(() => {});
+            }}
+            title={isMuted ? "Activar sonido (rueda para volumen)" : "Silenciar (rueda para volumen)"}
           >
             {isMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
           </button>

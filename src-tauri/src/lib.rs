@@ -33,12 +33,16 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use win_shell::{
-    capture_windows, detect_fullscreen_or_game, focus_or_toggle_window, hide_taskbar,
-    is_fast_boot_enabled, is_taskbar_hidden, launch_system_target, list_dock_windows,
-    list_pinned_taskbar_apps as scan_pinned_taskbar_apps, restore_taskbar,
-    restore_taskbar_if_hidden, restore_windows, set_fast_boot, set_topmost_rect_no_activate,
-    set_windows_taskbar_light_theme, trim_process_working_set, DockWindowItem, PinnedTaskbarApp,
-    ShellIntegrationStatus, WindowGeometry, WindowLayoutSnapshot,
+    capture_windows, close_dock_window as win_close_dock_window, detect_fullscreen_or_game,
+    focus_or_toggle_window, get_screen_brightness as win_get_screen_brightness, hide_taskbar,
+    is_fast_boot_enabled, is_taskbar_hidden, launch_screen_snip as win_launch_screen_snip,
+    launch_system_target, list_dock_windows,
+    list_pinned_taskbar_apps as scan_pinned_taskbar_apps,
+    pick_cursor_color as win_pick_cursor_color, restore_taskbar, restore_taskbar_if_hidden,
+    restore_windows, set_dock_window_minimized as win_set_dock_window_minimized, set_fast_boot,
+    set_screen_brightness as win_set_screen_brightness, set_topmost_rect_no_activate,
+    set_windows_taskbar_light_theme, trim_process_working_set, DockWindowItem, PickedColor,
+    PinnedTaskbarApp, ShellIntegrationStatus, WindowGeometry, WindowLayoutSnapshot,
 };
 
 struct AppRuntimeState {
@@ -172,6 +176,42 @@ async fn list_pinned_taskbar_apps() -> Vec<PinnedTaskbarApp> {
 #[tauri::command]
 fn focus_dock_window(hwnd: isize) -> Result<(), String> {
     focus_or_toggle_window(hwnd)
+}
+
+#[tauri::command]
+fn close_dock_window(hwnd: isize) -> Result<(), String> {
+    win_close_dock_window(hwnd)
+}
+
+#[tauri::command]
+fn set_dock_window_minimized(hwnd: isize, minimize: bool) -> Result<(), String> {
+    win_set_dock_window_minimized(hwnd, minimize)
+}
+
+#[tauri::command]
+async fn get_screen_brightness() -> Option<u8> {
+    tauri::async_runtime::spawn_blocking(win_get_screen_brightness)
+        .await
+        .unwrap_or(None)
+}
+
+#[tauri::command]
+async fn set_screen_brightness(level: u8) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || win_set_screen_brightness(level))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn pick_cursor_color(delay_ms: Option<u64>) -> Result<PickedColor, String> {
+    tauri::async_runtime::spawn_blocking(move || win_pick_cursor_color(delay_ms))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn launch_screen_snip() -> Result<(), String> {
+    win_launch_screen_snip()
 }
 
 #[tauri::command]
@@ -904,6 +944,12 @@ pub fn run() {
             list_dock_windows_cmd,
             list_pinned_taskbar_apps,
             focus_dock_window,
+            close_dock_window,
+            set_dock_window_minimized,
+            get_screen_brightness,
+            set_screen_brightness,
+            pick_cursor_color,
+            launch_screen_snip,
             seek_media_position,
             get_media_thumbnail,
             get_system_volume_level,
